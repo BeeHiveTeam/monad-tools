@@ -27,6 +27,9 @@
 #   2  one or more FAIL — node should NOT be deployed yet
 
 set -u
+# Non-login shells may omit the system administration tools used by the checks.
+export PATH="${PATH}:/usr/sbin:/sbin"
+
 # Note: no pipefail — `grep -q` exits early on match, causing SIGPIPE on producers
 # like journalctl/apt/dpkg, which would propagate as false failures.
 
@@ -887,9 +890,9 @@ check_ulimits() {
 check_sysctl() {
   # Network buffer sizes critical for raptorcast UDP throughput
   local rmem_max wmem_max
-  rmem_max=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
+  rmem_max=$(sysctl -n net.core.rmem_max 2>/dev/null) || rmem_max=""
 
-  wmem_max=$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)
+  wmem_max=$(sysctl -n net.core.wmem_max 2>/dev/null) || wmem_max=""
   # monad-bft (since ~0.14.x) sets SO_RCVBUF=62500000 on the dataplane UDP
   # socket and panics at startup if rmem_max is below that. The exact panic
   # message: "unable to set udp receive buffer size to 62500000. Got X instead.
@@ -897,7 +900,9 @@ check_sysctl() {
   # not a padded value above it. The monad apt package's
   # /etc/sysctl.d/90-monad-network-buffer.conf ships exactly 62500000.
   local need=62500000  # 62.5 MB — exact monad-bft requirement
-  if (( rmem_max >= need && wmem_max >= need )); then
+  if [[ ! "$rmem_max" =~ ^[0-9]+$ || ! "$wmem_max" =~ ^[0-9]+$ ]]; then
+    emit os "sysctl.netbuf" SKIP "kernel socket buffer limits unavailable"
+  elif (( rmem_max >= need && wmem_max >= need )); then
     emit os "sysctl.netbuf"     PASS "rmem_max=$rmem_max wmem_max=$wmem_max"
   elif ! _monad_pkg_installed; then
     # Pre-install: the monad apt package writes /etc/sysctl.d/90-monad-network-buffer.conf
@@ -910,8 +915,10 @@ check_sysctl() {
   fi
 
   local swappiness
-  swappiness=$(sysctl -n vm.swappiness 2>/dev/null || echo 60)
-  if (( swappiness <= 10 )); then
+  swappiness=$(sysctl -n vm.swappiness 2>/dev/null) || swappiness=""
+  if [[ ! "$swappiness" =~ ^[0-9]+$ ]]; then
+    emit os "sysctl.swappiness" SKIP "kernel swappiness unavailable"
+  elif (( swappiness <= 10 )); then
     emit os "sysctl.swappiness" PASS "vm.swappiness=$swappiness"
   else
     emit os "sysctl.swappiness" WARN "vm.swappiness=$swappiness — high" \

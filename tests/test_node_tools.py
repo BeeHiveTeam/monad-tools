@@ -31,6 +31,24 @@ class Doctor(unittest.TestCase):
         for args in (["--section"], ["--section="]):
             self.assertEqual(run([ROOT / "doctor/monad-doctor", *args]).returncode, 64)
 
+    def test_sysctl_partial_and_failed_reads(self):
+        commands = """
+sysctl() {
+    case "$2" in
+        net.core.rmem_max) printf '%s' "$READ_RMEM"; return "$READ_CODE" ;;
+        net.core.wmem_max) echo 62500000 ;;
+        vm.swappiness) return 1 ;;
+    esac
+}
+_monad_pkg_installed() { return 0; }
+emit() { echo "$2 $3"; }
+check_sysctl"""
+        for value, code, status in [("62500000", "0", "PASS"), ("4096", "0", "FAIL"),
+                                    ("", "1", "SKIP"), ("unexpected", "0", "SKIP")]:
+            with self.subTest(value=value):
+                result = self.check(commands, {"READ_RMEM": value, "READ_CODE": code})
+                self.assertEqual(result.splitlines(), ["sysctl.netbuf " + status, "sysctl.swappiness SKIP"])
+
     def test_stake(self):
         for metric, expected in [("49", "PASS"), ("0", "INFO"), ("1e20", "SKIP"),
                                  ("NaN", "SKIP"), ("1.25", "SKIP")]:
