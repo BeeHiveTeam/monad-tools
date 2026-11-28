@@ -60,9 +60,9 @@ SYSTEM_FILE_MAX_MIN=${SYSTEM_FILE_MAX_MIN:-65536}  # system-wide fs.file-max cap
 #   "There is a known bug affecting Linux kernel versions v6.8.0.56-generic
 #    – v6.8.0.59-generic (inclusive) that causes Monad clients to hang."
 KERNEL_MIN=${KERNEL_MIN:-6.8.0}
-KERNEL_MIN_PATCH=${KERNEL_MIN_PATCH:-60}      # apt name: 6.8.0-60-generic
+KERNEL_MIN_PATCH=${KERNEL_MIN_PATCH:-149}      # MF-14 Ubuntu generic baseline
 # 56-59: Monad client hangs. 136: monad-bft fails to start with
-# "failed to create buffer ring: Os { code: 22 }" — docs recommend 6.8.0.134 and an apt pin.
+# "failed to create buffer ring: Os { code: 22 }" — MF-14 now targets 6.8.0-149 for Ubuntu generic.
 # 136 was missing here, so a host that auto-upgraded into it got a green kernel check and
 # a node that would not come back after the next reboot.
 KERNEL_BUGGY_PATCHES=${KERNEL_BUGGY_PATCHES:-"56 57 58 59 136"}
@@ -98,8 +98,8 @@ while [[ $# -gt 0 ]]; do
     --quick)     QUICK_MODE=1 ;;
     --mode)      NODE_MODE="${2:-}"; shift ;;
     --mode=*)    NODE_MODE="${1#*=}" ;;
-    --section)   SECTION="${2:-}"; shift ;;
-    --section=*) SECTION="${1#*=}" ;;
+    --section)   [[ -n "${2:-}" ]] || { echo "--section needs a name" >&2; exit 64; }; SECTION="$2"; shift ;;
+    --section=*) SECTION="${1#*=}"; [[ -n "$SECTION" ]] || { echo "--section needs a name" >&2; exit 64; } ;;
     --no-color)  USE_COLOR=0 ;;
     -h|--help)
       sed -n '2,/^$/p' "$0" | sed 's/^# \?//'
@@ -748,24 +748,9 @@ check_os() {
 }
 
 kernel_upgrade_tip() {
-  # On Ubuntu <24.04 the `linux-generic-hwe-24.04` package does not exist
-  # (HWE meta-packages target their own LTS). Reinstall is the only way to
-  # reach kernel ≥${KERNEL_MIN}-${KERNEL_MIN_PATCH}. On 24.04 the HWE rolls
-  # forward as new generic kernels ship.
-  local ver_id=""
-  if [[ -r /etc/os-release ]]; then
-    ver_id=$(. /etc/os-release && echo "${VERSION_ID:-}")
-  fi
-  if [[ -n "$ver_id" ]] && ver_ge "$ver_id" "$UBUNTU_VERSION_MIN"; then
-    printf '%s\n' \
-      "Quick fix:   apt update && apt install --install-recommends linux-generic-hwe-${UBUNTU_VERSION_MIN} && reboot" \
-      "Verify:      uname -r   # → ≥${KERNEL_MIN}-${KERNEL_MIN_PATCH}-generic" \
-      "Why:         buggy 6.8.0-{56..59} kernels cause Monad client hangs (docs); HWE pulls a newer generic kernel."
-  else
-    printf '%s\n' \
-      "Action:      Reinstall with Ubuntu ${UBUNTU_VERSION_MIN}+ — HWE on older releases does not reach ${KERNEL_MIN}-${KERNEL_MIN_PATCH}." \
-      "Why:         apt repo is noble-only and docs target the noble HWE stack."
-  fi
+  printf '%s\n' \
+    "Review the signed Monad Foundation kernel announcement (MF-14, Ubuntu generic 6.8.0-149) and any superseding announcement before planning a maintenance window." \
+    "https://github.com/monad-crypto/mf-nodeops-comms/tree/main/announcements/mf-14"
 }
 
 # Is 6.8.0-136 actually blocked? The presence of a file in preferences.d proves nothing: apt
@@ -812,13 +797,8 @@ check_kernel() {
 
   # Reject buggy 6.8.0-{56..59} range explicitly (docs cite this hang bug)
   if [[ "$base" == "6.8.0" && -n "$patch" ]]; then
-    # 136 needs its OWN advice: the generic kernel_upgrade_tip suggests linux-generic-hwe-24.04,
-    # which on noble pulls the newest generic — i.e. 6.8.0-136 itself — so the "fix" leaves the
-    # host on the broken kernel, and its Verify step (uname -r >= 6.8.0-60) passes there too.
-    # The symptom differs as well: 136 does not hang, monad-bft refuses to start.
     if [[ "$patch" == "136" ]]; then
-      emit os "kernel.version"  FAIL "kernel $full — monad-bft will not start on 6.8.0-136 (failed to create buffer ring: Os { code: 22 })" \
-           $'Quick fix:   sudo apt install -y linux-image-6.8.0-134-generic linux-headers-6.8.0-134-generic\n             sudo tee /etc/apt/preferences.d/block-kernel-136.pref <<EOF\n             Package: linux-image-6.8.0-136-generic linux-headers-6.8.0-136-generic linux-modules-6.8.0-136-generic linux-modules-extra-6.8.0-136-generic\n             Pin: release *\n             Pin-Priority: -1\n             EOF\n             sudo reboot   # into 6.8.0-134\nVerify:      uname -r   # expect 6.8.0-134-generic, NOT 136\nWhy:         docs.monad.xyz recommends 6.8.0.134 and pinning 136 out. Do NOT install\n             linux-generic-hwe-24.04 here — on noble it pulls 136 straight back.'
+      emit os "kernel.version" FAIL "kernel $full — known buffer-ring startup failure" "$tip"
       return
     fi
     for bad in $KERNEL_BUGGY_PATCHES; do
@@ -830,7 +810,7 @@ check_kernel() {
     done
   fi
 
-  # Compare base version + patch number against minimum (6.8.0 + patch 60)
+  # Compare base version + patch number against the configured minimum
   if ver_ge "$base" "$KERNEL_MIN"; then
     if [[ "$base" == "$KERNEL_MIN" && -n "$patch" && "$patch" -lt "$KERNEL_MIN_PATCH" ]]; then
       emit os "kernel.version"  FAIL "kernel $full — need ≥${KERNEL_MIN}-${KERNEL_MIN_PATCH}" \
@@ -1169,44 +1149,35 @@ check_firewall() {
 
 # ===== Section: SECURITY =====
 check_validator_registration() {
-  # "Registered" and "in the active set" are different states, and the difference is the
-  # one that decides whether this node signs anything. self_stake_bps is the only metric
-  # that separates them: it stays 0 for a registered validator waiting on delegation.
+  # This gauge reports stake share in basis points. It is not a registry lookup.
   #
   # created_vote is a false friend here — it increments on nodes with no consensus
   # participation at all, so a node outside the set shows millions of them and looks busy.
   local port=9143 metrics
   if ! require_cmd curl; then
-    emit node "validator.registration" SKIP "curl unavailable — registration state NOT checked"
+    emit monad "validator.registration" SKIP "curl unavailable — registration state NOT checked"
     return
   fi
-  metrics=$(curl -s -m 5 "http://127.0.0.1:${port}/metrics" 2>/dev/null) || true
+  metrics=$(curl -fsS -m 5 "http://127.0.0.1:${port}/metrics" 2>/dev/null) || metrics=""
   if [[ -z "$metrics" ]]; then
-    emit node "validator.registration" SKIP "node metrics on :${port} unreachable — registration state NOT checked"
+    emit monad "validator.registration" SKIP "node metrics on :${port} unreachable — registration state NOT checked"
     return
   fi
 
   local bps
-  bps=$(printf '%s' "$metrics" | grep -m1 -E '^monad_state_node_state_self_stake_bps' \
-        | sed 's/{[^}]*}//' | awk '{print $2}')
-
+  bps=$(printf '%s\n' "$metrics" | awk '
+    /^monad_state_node_state_self_stake_bps([ {]|$)/ {
+      sub(/^monad_state_node_state_self_stake_bps(\{.*\})?[[:space:]]+/, "")
+      if ($1 ~ /^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ && $1+0 <= 10000 && $1+0 == int($1+0)) print $1+0
+      exit
+    }')
   if [[ -z "$bps" ]]; then
-    # Absent is not zero: a full-node never publishes this series, and so does a client
-    # too old to expose it. Either way we did not measure, so we do not claim.
-    emit node "validator.registration" SKIP \
-      "self_stake_bps not published — full-node, or a client that predates the metric" \
-      $'Note:        this is not "unregistered"; the series is simply absent here.\nCheck:       curl -s localhost:9143/metrics | grep self_stake_bps'
-    return
+    emit monad "validator.registration" SKIP "valid self_stake_bps unavailable — consensus membership unverified"
+  elif [[ "$bps" == 0 ]]; then
+    emit monad "validator.registration" INFO "reported stake share is zero basis points; verify membership against the on-chain consensus set"
+  else
+    emit monad "validator.registration" PASS "positive reported consensus stake share (self_stake_bps = ${bps})"
   fi
-
-  if [[ "$bps" == "0" || "$bps" == "0.0" ]]; then
-    emit node "validator.registration" INFO \
-      "registered but NOT in the active set (self_stake_bps = 0) — this node signs nothing yet" \
-      $'Why:         registration alone does not admit a validator; the set is ranked by stake\n             and entry needs total delegation above the active-set threshold.\nCheck:       cast call 0x...1000 (staking precompile) or the explorer for your id.\nNote:        a restart is free while this reads 0 — no blocks are missed.'
-    return
-  fi
-
-  emit node "validator.registration" PASS "in the active set (self_stake_bps = ${bps})"
 }
 
 check_metrics_exposure() {
@@ -1561,29 +1532,21 @@ check_mip8_timeline() {
     return
   fi
   # 0.16.0 exposes metrics on 9143 by default; earlier builds used the OTel scrape port 8889.
-  local payload="" port=""
+  local port phase=""
   for port in 9143 8889; do
-    payload=$(curl -sf --max-time 5 "http://localhost:${port}/metrics" 2>/dev/null) && [[ -n "$payload" ]] && break
-    payload=""
+    phase=$(curl -fsS --max-time 5 "http://localhost:${port}/metrics" 2>/dev/null | awk '
+      /^monad_triedb_migration_phase([ {]|$)/ {
+        sub(/^monad_triedb_migration_phase(\{.*\})?[[:space:]]+/, "")
+        if ($1 ~ /^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ && $1+0 <= 2 && $1+0 == int($1+0))
+          print int($1+0)
+        exit
+      }')
+    [[ -n "$phase" ]] && break
   done
-  if [[ -z "$payload" ]]; then
-    emit monad "monad.mip8-timeline" INFO "metrics endpoint (:9143, :8889) unreachable — MIP-8 phase NOT determined"
-    return
-  fi
-  local phase
-  # NOT $NF: the OTel Prometheus exposition appends a millisecond timestamp, so the last field
-  # is the clock, not the value —
-  #   monad_triedb_migration_phase{...} 0 1785475911990
-  # Strip the label block, then take the first remaining token.
-  phase=$(printf '%s\n' "$payload" \
-          | awk '/^monad_triedb_migration_phase/ {sub(/^[^ ]*[}] */,""); sub(/^monad_triedb_migration_phase */,""); print $1; exit}')
   if [[ -z "$phase" ]]; then
-    # Absence is its own answer, and not the same as "phase 0": older node builds do not
-    # publish this series at all.
-    emit monad "monad.mip8-timeline" SKIP "monad_triedb_migration_phase not published by this node build — phase NOT verified"
+    emit monad "monad.mip8-timeline" SKIP "valid migration phase unavailable on :9143 and :8889"
     return
   fi
-  phase="${phase%%.*}"
 
   # Is a fork scheduled for THIS network? null / absent means no.
   local network fork_ts="" now left="" deadline=""
@@ -1605,7 +1568,7 @@ check_mip8_timeline() {
              "legacy/slot storage, but MONAD_TEN is scheduled for ${network} at ${deadline} (~${left}d) — Phase A NOT done" \
              $'Why:         the release that activates the fork refuses to start without a page\n             timeline, and a node still on slot encoding stops following the chain\n             at the fork. This is not a warning about the future: an upgrade attempted\n             before Phase A aborts at startup.\nQuick fix:   run Phase A (dual-db activation) BEFORE upgrading:\n             https://docs.monad.xyz/node-ops/upgrade-instructions/page-storage-mip-8-migration\nVerify:      monad-mpt --storage /dev/triedb   # expect Primary ethereum AND Secondary monad\nValidators:  migrate only when your cohort is announced.'
       else
-        emit monad "monad.mip8-timeline" PASS "legacy/slot storage; no MONAD_TEN fork scheduled for ${network:-this network} yet"
+        emit monad "monad.mip8-timeline" WARN "legacy/slot storage; a fork deadline for ${network:-this network} could not be verified"
       fi
       ;;
     1)
@@ -1820,8 +1783,8 @@ if re.fullmatch(ok, s):
   case "$field" in
     monad_version)
       printf '%s' "$json" | tr -d ' \n' \
-        | grep -oE "\"${net}\":\{\"monad_version\":\"[0-9]+\.[0-9]+\.[0-9]+[^\"]*\"" \
-        | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^"]*' | head -1 ;;
+        | grep -oE "\"${net}\":\{\"monad_version\":\"[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.~+-]*\"" \
+        | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.~+-]*' | head -1 ;;
     mip8.hardfork_timestamp)
       printf '%s' "$json" | tr -d ' \n' \
         | grep -oE "\"${net}\":\{[^}]*\"mip8\":\{\"hardfork_timestamp\":[0-9]+" \
@@ -1851,54 +1814,19 @@ network_target() {
 }
 
 check_github_release() {
-  # Cross-check the installed version against MF's target for THIS network.
-  # Priority: docs.monad.xyz/networks.json (per-network, machine-readable) →
-  # GitHub releases/latest (network-agnostic fallback).
-  if ! command -v curl >/dev/null; then return; fi
-  local latest="" installed="" network="" net_target="" source=""
+  local installed
   installed=$(dpkg-query -W -f='${Version}' monad 2>/dev/null || true)
   network_target
-  net_target=$NET_TARGET
-  network=$NET_NAME
-  if [[ -n "$net_target" ]]; then
-    latest="$net_target"
-    source="networks.json target for ${network}"
+  if [[ -z "$NET_TARGET" ]]; then
+    emit monad "monad.upstream" INFO "Cannot verify the approved version for ${NET_NAME:-this network} in docs.monad.xyz/networks.json"
+  elif [[ -z "$installed" ]]; then
+    emit monad "monad.upstream" INFO "${NET_NAME} target is v${NET_TARGET} (package unavailable)"
+  elif dpkg --compare-versions "$installed" eq "$NET_TARGET"; then
+    emit monad "monad.upstream" PASS "matches ${NET_NAME} target v${NET_TARGET}"
+  elif dpkg --compare-versions "$installed" gt "$NET_TARGET"; then
+    emit monad "monad.upstream" INFO "installed v${installed} is ahead of ${NET_NAME} target v${NET_TARGET}; review the network announcement"
   else
-    latest=$(curl -fsS -m 5 -H 'Accept: application/vnd.github+json' \
-      https://api.github.com/repos/category-labs/monad-bft/releases/latest 2>/dev/null \
-      | grep -oE '"tag_name":[^,]+' | head -1 \
-      | grep -oE 'v[0-9.]+(-[a-z0-9.]+)?' | sed 's/^v//')
-    source="GitHub latest stable (network unknown — verify against your network's target)"
-  fi
-  if [[ -z "$latest" ]]; then
-    emit monad "monad.upstream" INFO "networks.json and GitHub API unreachable (offline or rate-limited)"
-    return
-  fi
-  if [[ -z "$installed" ]]; then
-    emit monad "monad.upstream" INFO "$source: v$latest (monad not installed yet)"
-  elif [[ "$latest" == "$installed" ]]; then
-    emit monad "monad.upstream" PASS "matches $source (v$latest)"
-  else
-    # Distinguish "we're ahead" (e.g. on RC) vs "we're behind"
-    if printf '%s\n%s\n' "$latest" "$installed" | sort -V -C 2>/dev/null; then
-      emit monad "monad.upstream" INFO "installed v$installed > $source v$latest (RC, pre-release, or network not yet upgraded)"
-    elif [[ -z "$net_target" ]]; then
-      # GitHub's latest tag is network-agnostic: testnet and mainnet run different versions, so
-      # without the node's network there is no version to tell the operator to install.
-      emit monad "monad.upstream" INFO "$source is v$latest, installed v$installed — network unknown, not judged" \
-           $'Check:       https://docs.monad.xyz/networks.json → monad_version for your network\nWhy:         node.toml has neither network_name nor a known chain_id, so this run cannot\n             tell which version is approved for this node.'
-    else
-      # Install exactly the target, not apt's candidate: the repo can already carry a version
-      # that is not approved for this network (0.16.4 sat there while testnet's target was 0.16.3),
-      # and `--only-upgrade monad` would take it. Same command shape as the upgrade pages.
-      emit monad "monad.upstream" WARN "$source is v$latest > installed v$installed" \
-           "Quick fix:   sudo apt update && sudo apt install --reinstall monad=${latest} -y --allow-downgrades --allow-change-held-packages
-             sudo apt-mark hold monad   # docs: keeps apt from moving past the approved version
-Verify:      dpkg-query -W -f='\${Version}\\n' monad   # expect ${latest}
-Why:         lagging behind the network's target carries consensus-bug exposure; read the
-             release's upgrade page first — some versions need extra steps.
-Note:        upgrade during a low-stakes window — monad-bft restarts mid-epoch."
-    fi
+    emit monad "monad.upstream" WARN "${NET_NAME} target is v${NET_TARGET}, installed v${installed}"          "Review the signed network release and the upgrade instructions: https://docs.monad.xyz/node-ops/upgrade-instructions/v${NET_TARGET}"
   fi
 }
 
@@ -1950,10 +1878,10 @@ check_monad_install() {
            $'Why:         apt-cache greedy candidate picks any higher version including ~rc.X.\n             Stay on stable; rotate forward only when the RC promotes to a tagged release.'
     else
       emit monad "monad.version" WARN "installed=$installed, apt offers $available — network target unknown, check before upgrading" \
-           $'Check:       https://docs.monad.xyz/networks.json → monad_version for your network\nThen:        sudo apt install --reinstall monad=<that version> -y --allow-downgrades --allow-change-held-packages\n             sudo apt-mark hold monad\nWhy:         the repo serves every network\'s versions; its newest is not necessarily approved\n             for yours (0.16.4 was offered while testnet\'s target was 0.16.3).'
+           $'Check:       https://docs.monad.xyz/networks.json → monad_version for your network\nThen:        follow the signed upgrade instructions for that network and version\n             sudo apt-mark hold monad\nWhy:         the repo serves every network\'s versions; its newest is not necessarily approved\n             for yours (0.16.4 was offered while testnet\'s target was 0.16.3).'
     fi
   else
-    emit monad "monad.version"   PASS "installed=$installed (apt offers nothing newer)"
+    emit monad "monad.version"   INFO "installed=$installed; approved network version could not be verified"
   fi
 
   # Auth UDP check — wireauth log entries (DEBUG level, may need broader scan)

@@ -28,7 +28,7 @@ sudo ./monad-validator-setup --non-interactive \
 
 Zero prompts. The script:
 - partitions `nvme1n1` for `/dev/triedb`
-- installs `monad` (auto-detect latest stable from GitHub releases)
+- installs the `monad` package for the selected network
 - writes the full-node template with `beneficiary=0x000…000` (burn address)
 - applies the Foundation snapshot (testnet < 5 min)
 - starts `monad-bft` + `monad-execution` + `monad-rpc`
@@ -45,8 +45,8 @@ Zero prompts. The script:
 7. **TriedB SYMLINK udev rule** — `ENV{ID_PART_ENTRY_UUID}==<PARTUUID>, MODE="0666", SYMLINK+="triedb"`. Idempotent: skipped if step 4 already created it.
 8. **CVE mitigations (Foundation advisory)** — blacklists `algif_aead` (CVE-2026-31431, Foundation Discord 2026-04-30) + sets `Unattended-Upgrade::Automatic-Reboot "false"` (so apt security updates don't reboot mid-block-proposal). Both idempotent, confirm-prompted.
 9. **chrony** — replaces `systemd-timesyncd` (prompts before — you may already run `ntpd` / OpenNTPD)
-10. **Monad apt package** — repo + key (auto-dearmor). **Auto-detects version**: GitHub releases/latest (stable only, not RC) → apt-cache fallback (refuses pre-releases). After install: **`apt-mark hold monad`**.
-11. **Triedb format** — `systemctl start monad-mpt` (one-shot, per docs). Auto-runs if `/dev/triedb` present and monad-mpt hasn't completed yet.
+10. **Monad apt package** — repo + key (auto-dearmor). Selects the target from the Foundation network manifest first. An explicitly pinned version takes precedence. Verifies the archive primary key before replacing the keyring. After install: **`apt-mark hold monad`**.
+11. **Triedb format** — `systemctl start monad-mpt` (one-shot, per docs). Runs on a stopped node with `/dev/triedb` present when monad-mpt has not completed in this boot.
 12. **Bootstrap configs** — `.env` + `node.toml` from `$MF_BUCKET/config/<network>/latest/`. **Detects existing template mismatch**: if a validator-template node.toml is present but you asked for full-node (or vice versa), backs up + replaces. This catches the recovery flow when a validator without on-chain stake gets refused by bootstraps and needs to revert to full-node mode.
 13. **node.toml customize** — auto-injects `beneficiary` + `node_name` if provided via flags (`--beneficiary=0x...`, `--node-name=...`). For `--full-node` mode the beneficiary is forced to `0x000…000`. Skipped if already set.
 14. **Validator key generation** — runs `monad-keystore create` for SECP + BLS keys when `--generate-keys` is set. Password mode: `--keys-password=auto` (32-byte random, shown once + backed up in `/opt/monad/backup/`) or `prompt` (typed twice).
@@ -57,7 +57,7 @@ Zero prompts. The script:
 19. **UFW** — auto-detected SSH port(s) + 8000/tcp+udp + 8001/udp (+ 8002/udp, direct UDP, on testnet), and an explicit `deny 9143/tcp` for the client's metrics endpoint, which the Foundation asks operators to keep off the public internet. Loopback is unaffected, so local readers keep working. Prompts before `ufw enable`.
 20. **iptables UDP length filter** — `iptables -I INPUT -p udp --dport 8000 -m length --length 0:1400 -j DROP` per docs. Persisted via `netfilter-persistent` OR `/etc/ufw/before.rules`. Prompts before insert.
 21. **(optional)** `--with-monitoring` → [BeeHive monad-grafana](https://github.com/BeeHiveTeam/monad-grafana) installer
-22. **Snapshot restore (default ON)** — `curl $MF_BUCKET/scripts/<network>/restore-from-snapshot.sh | bash` per docs hard-reset. Auto-skips when ledger already has ≥100 MB of data and no role transition happened. Use `--no-snapshot-restore` to skip even on fresh installs.
+22. **Snapshot restore (default ON)** — automatic setup skips an active node or an existing populated TrieDB. For an explicit replacement the installer obtains confirmation and downloads the Foundation helper before stopping services. It passes the selected network to the helper, which checks the archive before reformatting TrieDB and importing the snapshot. A failed helper leaves the services stopped for inspection. Use `--no-snapshot-restore` to skip this step.
 23. **🔧 OPTIONAL — Start services** — `systemctl enable --now monad-bft monad-execution monad-rpc`. Prompts with explicit warnings: "node.toml correct? keys placed? triedb formatted?". Or `--start-services`.
 24. **VDP OTel push** — runs MF setup script (`bucket.monadinfra.com/tmp/otel-validator-setup.sh`, sha256-verified). Off by default: the Foundation turned its push endpoint off on 26.10.2026 and scrapes `:9143` instead (on a testnet validator, allow `84.32.32.227` to that port). Runs **after** start-services so the MF script's `secp_key` verify against `:8889/metrics` has data to read. Soft-fail: if MF script verify fails, the install is not marked failed — config still applied, operator re-runs after node syncs.
 25. **JSON post-install report** at `/var/lib/monad-validator-setup/report-<ts>.json`
@@ -221,10 +221,11 @@ Override via environment variable:
 | `MONAD_APT_REPO` | `https://pkg.category.xyz/` | Category Labs apt source URL (per docs) |
 | `MONAD_APT_SUITE` | `noble` | apt suite (only `noble` exists upstream) |
 | `MONAD_APT_KEY_URL` | `${MONAD_APT_REPO}keys/public-key.asc` | ASCII-armored GPG signing key (dearmored on install) |
+| `MONAD_APT_KEY_FINGERPRINT` | `7C42CFAB84ABB23B5040082CDE2DABCA749E2B10` | Expected primary key from the [official 0.16.7 instructions](https://docs.monad.xyz/node-ops/upgrade-instructions/v0.16.7) |
 | `MONAD_APT_KEYRING` | `/etc/apt/keyrings/category-labs.gpg` | local keyring path |
 | `MONAD_PKG_VERSION_TESTNET` | (empty — auto) | optional pin if testnet should diverge from mainnet |
 | `MONAD_PKG_VERSION_MAINNET` | (empty — auto) | optional pin if mainnet should diverge from testnet |
-| `MONAD_PKG_VERSION` | unset (auto-detect) | hard pin. Without it: GitHub releases/latest (stable only) → apt-cache fallback. Pre-release suffixes (`~rc/~alpha/~beta`) refused unless explicit. |
+| `MONAD_PKG_VERSION` | unset (auto-detect) | hard pin. Without it: the Foundation target for the selected network in `docs.monad.xyz/networks.json`. If the target is unavailable, a fresh install stops. |
 | `MF_BUCKET` | `https://bucket.monadinfra.com` | Foundation config bucket |
 | `OTEL_VERSION` | `0.139.0` | otelcol pinned version (matches docs.monad.xyz) |
 | `OTEL_CHECKSUM` | `1a1576dde7d51fa7094f4963ceaff37c91ac7b9c9593ba735a3a328ec6f8acd9` | otelcol .deb sha256 (matches docs.monad.xyz) |

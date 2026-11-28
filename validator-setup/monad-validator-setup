@@ -141,18 +141,9 @@ MONAD_APT_SUITE="${MONAD_APT_SUITE:-noble}"
 # now /keys/public-key.asc (ASCII-armored — requires `gpg --dearmor`).
 MONAD_APT_KEY_URL="${MONAD_APT_KEY_URL:-https://pkg.category.xyz/keys/public-key.asc}"
 MONAD_APT_KEYRING="${MONAD_APT_KEYRING:-/etc/apt/keyrings/category-labs.gpg}"
-# Monad package version policy.
-# Default: track whatever Category Labs publishes as the "candidate" in their
-# apt repo (https://pkg.category.xyz/). This is what `apt install monad`
-# without a version pin gets, and it's the source-of-truth the docs page
-# mirrors. By detecting the candidate at install time we never need to hand-
-# edit a hardcoded pin when MF/CL bump a release.
-#
-# Override paths (in priority order):
-#   MONAD_PKG_VERSION=0.14.3    → install exactly this version
-#   MONAD_PKG_VERSION=""        → install latest candidate from apt repo (default)
-#   MONAD_PKG_VERSION_TESTNET=  → per-network override (set both to keep them divergent)
-#   MONAD_PKG_VERSION_MAINNET=
+# Published Category Labs archive primary fingerprint in the v0.16.7 instructions.
+MONAD_APT_KEY_FINGERPRINT="${MONAD_APT_KEY_FINGERPRINT:-7C42CFAB84ABB23B5040082CDE2DABCA749E2B10}"
+# Explicit package pins take precedence over the Foundation's per-network manifest.
 MONAD_PKG_VERSION_TESTNET="${MONAD_PKG_VERSION_TESTNET-}"
 MONAD_PKG_VERSION_MAINNET="${MONAD_PKG_VERSION_MAINNET-}"
 MONAD_PKG_VERSION="${MONAD_PKG_VERSION-__auto__}"   # __auto__ = decide after apt update
@@ -319,8 +310,7 @@ FLAGS (all optional)
   -h, --help                        This message.
 
 ENVIRONMENT OVERRIDES
-  MONAD_PKG_VERSION=X.Y.Z           Pin exact monad version (otherwise auto-detected
-                                    from GitHub releases/latest, falls back to apt).
+  MONAD_PKG_VERSION=X.Y.Z           Pin exact monad version (otherwise read from the network manifest).
   MF_BUCKET=URL                     Monad Foundation config bucket
                                     (default: https://bucket.monadinfra.com).
   UFW_SSH_PORT="22 2222"            Override auto-detected SSH port list.
@@ -486,11 +476,7 @@ choose_network() {
   resolve_pkg_version
 }
 
-# Resolve MONAD_PKG_VERSION from per-network env overrides if the user set them.
-# If neither this nor MONAD_PKG_VERSION is set, leave value empty — the real
-# version will be auto-detected from `apt-cache policy monad` after the repo
-# is added (see step_monad_install). This means the script tracks whatever
-# Category Labs publishes without anyone hand-editing version pins.
+# A per-network pin applies when no global override was supplied.
 resolve_pkg_version() {
   if [[ "$MONAD_PKG_VERSION" == "__auto__" ]]; then
     case "$NETWORK" in
@@ -502,7 +488,7 @@ resolve_pkg_version() {
   if [[ -n "$MONAD_PKG_VERSION" ]]; then
     info "Pinned monad version: ${C_BOLD}${MONAD_PKG_VERSION}${C_RESET} (env override)"
   else
-    info "Monad version: ${C_BOLD}auto${C_RESET} — will use apt repo candidate at install time"
+    info "Monad version: ${C_BOLD}auto${C_RESET} — will resolve the network target at install time"
   fi
 
   # The Foundation no longer takes pushed metrics: its OTel endpoint was turned off on 26.10.2026
@@ -609,9 +595,33 @@ step_preflight() {
       else
         fatal "Aborted by user"
       fi ;;
-    *) warn "Preflight: unknown exit code $rc" ;;
+    *) err "Preflight did not complete (exit $rc)"; return 1 ;;
   esac
 }
+
+# Require exactly the expected primary key. Subkey fingerprints do not authorize
+# an unrelated primary key in the same keyring.
+archive_key_matches() {
+  local metadata primaries
+  [[ -s "$1" ]] || return 1
+  metadata=$(gpg --batch --no-options --with-colons --show-keys "$1" 2>/dev/null) || return 1
+  primaries=$(awk -F: '$1=="pub" { primary=1 } $1=="fpr" && primary { print $10; primary=0 }' <<<"$metadata")
+  [[ "$primaries" == "$MONAD_APT_KEY_FINGERPRINT" && "$primaries" =~ ^[A-F0-9]{40}$ ]]
+}
+
+install_archive_key() (
+  # Keep the previous trust file intact until the complete replacement passes verification.
+  local dir tmp
+  dir=$(dirname -- "$MONAD_APT_KEYRING")
+  mkdir -p -- "$dir" || return 1
+  tmp=$(mktemp -d "$dir/.monad-archive.XXXXXXXX") || return 1
+  trap 'rm -rf -- "$tmp"' EXIT
+  curl -fsSL --max-time 30 -o "$tmp/key.asc" "$MONAD_APT_KEY_URL" &&
+    gpg --batch --dearmor --output "$tmp/key.gpg" "$tmp/key.asc" &&
+    archive_key_matches "$tmp/key.gpg" &&
+    chmod 644 "$tmp/key.gpg" &&
+    mv -fT -- "$tmp/key.gpg" "$MONAD_APT_KEYRING"
+)
 
 # ===== Step: dependencies =====
 # Per docs (full-node-installation): apt install -y curl nvme-cli aria2 jq
@@ -627,7 +637,7 @@ step_dependencies() {
   # after iptables-persistent) silently removes iptables-persistent. We do NOT
   # bundle iptables-persistent here. The iptables UDP DROP rule is persisted
   # via UFW's /etc/ufw/before.rules instead (handled by step_iptables_ddos).
-  local pkgs=(curl gnupg nvme-cli aria2 jq ethtool ufw iptables parted python3)
+  local pkgs=(curl gnupg nvme-cli aria2 wget zstd jq ethtool ufw iptables parted python3)
   local missing=()
   for p in "${pkgs[@]}"; do
     dpkg -l "$p" 2>/dev/null | grep -qE '^.i  ' || missing+=("$p")
@@ -643,6 +653,9 @@ step_dependencies() {
   # apt update failure here is almost always a broken /etc/apt/sources.list.d
   # entry (e.g. a half-configured Category Labs source from a previous run).
   # Bail out — silent success masked the real problem before.
+  if [[ -e /etc/apt/sources.list.d/category-labs.sources ]] && ! archive_key_matches "$MONAD_APT_KEYRING"; then
+    install_archive_key || { err "Could not verify the Category Labs archive key"; return 1; }
+  fi
   if ! run "apt update" apt-get update -qq; then
     err "apt-get update failed — likely a broken entry in /etc/apt/sources.list.d/"
     err "Inspect: sudo apt-get update    (without -qq to see the offending source)"
@@ -1046,6 +1059,15 @@ step_triedb_format() {
     info "/dev/triedb not present — partition first or skip"
     return 0
   fi
+  local unit state
+  for unit in monad-bft monad-execution monad-rpc; do
+    state=$(systemctl show "$unit" -p ActiveState --value) || return 1
+    case "$state" in
+      active) info "$unit is active — skipping TrieDB initialization"; return 0 ;;
+      inactive|failed) ;;
+      *) err "Cannot initialize TrieDB while $unit has state '$state'"; return 1 ;;
+    esac
+  done
   # Idempotency: skip only when monad-mpt has ACTUALLY been started and
   # exited cleanly. ExecMainStatus=0 alone matches a never-started unit too
   # (default value before first run), which made us skip on a fresh install
@@ -1755,6 +1777,30 @@ PYEOF
 # skip when the ledger already has data unless LEDGER_SUSPECT (a node.toml
 # template swap that may invalidate chain state). A beneficiary-only
 # full→validator promotion keeps its synced triedb — never re-snapshots.
+# The format step initializes blank media before restore. Read all timelines:
+# a second timeline with finalized history also requires overwrite consent.
+triedb_reports_empty() {
+  # monad-mpt prints one global finalized height and a History for each
+  # timeline. A database may already hold roots before its first finalization.
+  awk '
+    /^[[:space:]]*Latest finalized is / {
+      finalized = ($4 == "0," || $4 == "18446744073709551615,")
+    }
+    /^Active timelines:[[:space:]]*$/ { active++; next }
+    active && /^[[:space:]]*(Primary|Secondary):[[:space:]]*$/ {
+      if (timelines && !empty) invalid = 1
+      if ((++timelines == 1 && $1 != "Primary:") || (timelines == 2 && $1 != "Secondary:")) invalid = 1
+      empty = 0
+      next
+    }
+    active && /^[[:space:]]*History:/ {
+      if (!timelines || empty || $0 !~ /^[[:space:]]*History: empty \(no roots written yet\)[[:space:]]*$/) invalid = 1
+      empty = 1
+    }
+    END { exit !(active == 1 && finalized && timelines >= 1 && timelines <= 2 && empty && !invalid) }
+  ' <<< "$1"
+}
+
 step_snapshot_restore() {
   if (( WITH_SNAPSHOT_RESTORE == 0 )); then
     info "Skipping snapshot restore (--no-snapshot-restore was passed)"
@@ -1773,31 +1819,19 @@ step_snapshot_restore() {
     return 1
   fi
 
-  # If services are running, stop them — restoring under a live node would
-  # corrupt state. Remember we did this so step_start_services later starts
-  # them back up.
-  # Check ALL THREE units, not just monad-bft. They are independent, and the classic failure
-  # state is "bft crashed, execution still running" — in which case this saw nothing active,
-  # stopped nothing, and then ran `monad-mpt --truncate --yes` while monad-execution still held
-  # the device open.
-  local services_were_active=0
-  local _svc _running=""
-  for _svc in monad-bft monad-execution monad-rpc; do
-    systemctl is-active --quiet "$_svc" 2>/dev/null && _running+="$_svc "
+  local -a running=()
+  local unit state
+  for unit in monad-bft monad-execution monad-rpc; do
+    state=$(systemctl show "$unit" -p ActiveState --value) || return 1
+    case "$state" in
+      active) running+=("$unit") ;;
+      inactive|failed) ;;
+      *) err "$unit has uncertain or transitional state '$state' — deferring snapshot restore"; return 1 ;;
+    esac
   done
-  if [[ -n "$_running" ]]; then
-    services_were_active=1
-    warn "Active services (${_running% }) — stopping them for snapshot restore"
-    run "stopping services" systemctl stop monad-bft monad-execution monad-rpc || true
-    # Confirm nothing still holds /dev/triedb before we truncate it.
-    local _still=""
-    for _svc in monad-bft monad-execution monad-rpc; do
-      systemctl is-active --quiet "$_svc" 2>/dev/null && _still+="$_svc "
-    done
-    if [[ -n "$_still" ]]; then
-      err "Could not stop: ${_still% } — refusing to truncate triedb while it may be in use."
-      return 1
-    fi
+  if (( ${#running[@]} && ! WITH_SNAPSHOT_RESTORE_EXPLICIT )); then
+    info "Existing Monad services are active — skipping automatic snapshot restore."
+    return 0
   fi
 
   # Skip if ledger already has data AND no role transition AND the operator
@@ -1826,56 +1860,27 @@ step_snapshot_restore() {
   # `--skip-preflight --with-vdp-otel` keeps WITH_SNAPSHOT_RESTORE=1, so that window meant
   # `monad-mpt --truncate` wiping a fully synced database. Ask triedb itself as well.
   local triedb_populated=0
-  if [[ -L /dev/triedb || -b /dev/triedb ]] && command -v monad-mpt >/dev/null 2>&1; then
-    # Decide by EXIT CODE first, exactly like the truncate probe further down does. An
-    # uninitialized device makes monad-mpt abort (SIGABRT/FATAL) while still writing quill
-    # banners to stdout, so "output is non-empty but has no markers" is NOT evidence of a
-    # database — the earlier version fell into its else branch there and declared the device
-    # POPULATED. On a greenfield install that skipped the documented snapshot restore entirely
-    # and left the node syncing from genesis.
-    local mpt_out="" mpt_rc=0
-    mpt_out=$(timeout "$MPT_PROBE_TIMEOUT" monad-mpt --storage /dev/triedb 2>&1) || mpt_rc=$?
-    local fin=""
-    fin=$(grep -oE 'Latest finalized is [0-9]+' <<<"$mpt_out" | grep -oE '[0-9]+' | head -1)
-    # A TIMEOUT is not evidence of an empty device — quite the opposite: opening a large,
-    # populated mainnet triedb is exactly what takes a long time. Treating rc=124 as
-    # "uninitialised" would skip the protective gate below, and the second probe further down
-    # (which has the same timeout now) could then truncate a fully synced database. Fail safe.
-    if (( mpt_rc == 124 )); then
-      warn "monad-mpt timed out after ${MPT_PROBE_TIMEOUT}s — assuming POPULATED to avoid wiping data."
-      triedb_populated=1
-    elif (( mpt_rc != 0 )) && grep -qE 'FATAL|has not been initialised' <<<"$mpt_out"; then
-      info "triedb is not initialised yet (monad-mpt rc=${mpt_rc}) — snapshot restore applies."
-    elif (( mpt_rc != 0 )); then
-      warn "monad-mpt failed (rc=${mpt_rc}) without saying the device is uninitialised — assuming POPULATED."
-      triedb_populated=1
-    elif [[ -n "$fin" ]] && (( fin > 0 )); then
-      triedb_populated=1
-      info "triedb reports a populated database (latest finalized ${fin})."
-    elif grep -q 'Active timelines' <<<"$mpt_out"; then
-      info "triedb is initialised but reports no finalized block yet."
-    else
-      warn "monad-mpt returned success but no recognisable state — assuming POPULATED to avoid wiping data."
+  if (( ${#running[@]} )); then
+    # Never probe a live database. Treat it as populated for overwrite consent.
+    triedb_populated=1
+  else
+    local mpt_out
+    if ! mpt_out=$(timeout "$MPT_PROBE_TIMEOUT" monad-mpt --storage /dev/triedb 2>&1); then
+      err "Cannot read initialized TrieDB — inspect it before restoring."
+      return 1
+    fi
+    if ! triedb_reports_empty "$mpt_out"; then
       triedb_populated=1
     fi
   fi
   if (( triedb_populated )) && (( WITH_SNAPSHOT_RESTORE_EXPLICIT == 0 )); then
     info "triedb already holds a database — skipping snapshot restore (ledger size is not the deciding factor)."
     info "To force re-import: re-run with --snapshot-restore (triedb is truncated automatically)."
-    if (( services_were_active )); then
-      info "Restarting services that were stopped pre-check…"
-      run "starting services" systemctl start monad-bft monad-execution monad-rpc || true
-    fi
     return 0
   fi
   if (( ledger_bytes > 104857600 )) && (( LEDGER_SUSPECT == 0 )) && (( WITH_SNAPSHOT_RESTORE_EXPLICIT == 0 )); then
     info "Ledger already populated ($(( ledger_bytes / 1048576 )) MB) and chain state intact — skipping snapshot."
     info "To force re-import: re-run with --snapshot-restore (triedb is truncated automatically)."
-    # If we stopped services for this check, restart them.
-    if (( services_were_active )); then
-      info "Restarting services that were stopped pre-check…"
-      run "starting services" systemctl start monad-bft monad-execution monad-rpc || true
-    fi
     return 0
   fi
   if (( LEDGER_SUSPECT == 1 )); then
@@ -1885,7 +1890,7 @@ step_snapshot_restore() {
   local snap_url="${MF_BUCKET}/scripts/${NETWORK}/restore-from-snapshot.sh"
 
   if (( DRY_RUN )); then
-    echo "  ${C_DIM}[dry-run] curl -sSL $snap_url | bash${C_RESET}"
+    echo "  ${C_DIM}[dry-run] fetch $snap_url and run the Foundation helper with --network $NETWORK${C_RESET}"
     return 0
   fi
 
@@ -1919,94 +1924,72 @@ step_snapshot_restore() {
   fi
   if (( proceed == 0 )); then
     info "Skipped — re-run with --snapshot-restore (or stop services + curl manually)"
-    if (( services_were_active )); then
-      run "restarting services" systemctl start monad-bft monad-execution monad-rpc || true
-    fi
     return 0
   fi
 
-  # Truncate an already-initialized triedb BEFORE the MF restore script runs.
-  # The MF restore-from-snapshot.sh only `monad-mpt --create`s an *uninitialized*
-  # triedb; on an already-initialized one it does nothing and then runs
-  # `monad-cli --load_binary_snapshot` on top — which fails with
-  # "database must be hard reset" on a node that has synced past the snapshot.
-  # `rm -rf ledger/*` does NOT help: the ledger dir is on the filesystem, the
-  # triedb lives on the raw /dev/triedb partition. monad-mpt --truncate is the
-  # documented hard-reset for the DB. We only reach here after the operator has
-  # confirmed the (destructive) restore, so truncating is the intended action.
-  # DOWNLOAD AND VALIDATE BEFORE TRUNCATING. The truncate used to run first, so a DNS failure,
-  # a 503 from the bucket or a --max-time cut left the operator with an empty triedb and no
-  # snapshot — the code even admitted it ("triedb has already been truncated"). Fetching first
-  # costs nothing and closes that window entirely.
-  # Download to a file, THEN execute. `curl … | bash` here had no -f (so an HTTP 404/503
-  # error page was piped into bash) and no pipefail (so curl's exit code was discarded and only
-  # bash's was checked). A transfer cut short by --max-time could deliver a syntactically valid
-  # PREFIX of the script, which would run partially and exit 0 — and this happens AFTER
-  # `monad-mpt --truncate`, i.e. with the database already wiped, while reporting
-  # "Snapshot restore completed". Same download-then-run pattern as the VDP step already uses.
-  local snap_script="/tmp/monad-restore-from-snapshot-$$.sh"
+  # The Foundation helper downloads, verifies, and extracts the snapshot before
+  # resetting TrieDB in the format required by that snapshot. Running a second
+  # truncate here would erase the old database even if the download fails.
+  local snap_script
+  snap_script=$(mktemp) || return 1
   info "Fetching $snap_url …"
   if ! curl -fsSL --max-time 120 -o "$snap_script" "$snap_url"; then
     err "Failed to download $snap_url — nothing destroyed, triedb is untouched."
     err "Check connectivity to the bucket and re-run."
     rm -f "$snap_script"
-    # We stopped the node above; a failed download must not leave it down.
-    if (( services_were_active )); then
-      run "restarting services" systemctl start monad-bft monad-execution monad-rpc || true
-    fi
     return 1
   fi
-  if [[ ! -s "$snap_script" ]] || ! head -1 "$snap_script" | grep -qE '^#!|^#|^set '; then
+  if [[ ! -s "$snap_script" ]] || ! head -1 "$snap_script" | grep -qE '^#!|^#|^set ' || ! bash -n "$snap_script"; then
     err "Downloaded snapshot script looks wrong (empty or not a shell script) — triedb untouched:"
     head -3 "$snap_script" | sed 's/^/    /' >&2
     rm -f "$snap_script"
-    if (( services_were_active )); then
-      run "restarting services" systemctl start monad-bft monad-execution monad-rpc || true
-    fi
     return 1
   fi
 
-  if [[ -e /dev/triedb ]] && command -v monad-mpt >/dev/null 2>&1; then
-    # Decide "uninitialized" by EXIT CODE first (monad-mpt opens an existing DB
-    # with exit 0; an uninitialized device errors non-zero), with the FATAL
-    # string as a fallback — grepping stdout alone was fragile against the
-    # tool's wording. Either signal → skip truncate and let MF restore --create.
-    # Same timeout as the probe above: two probes of the same device with different timeouts
-    # could disagree, and the disagreement is precisely what would let a truncate through.
-    mpt_probe=$(timeout "$MPT_PROBE_TIMEOUT" monad-mpt --storage /dev/triedb 2>&1); mpt_rc=$?
-    if (( mpt_rc == 124 )); then
-      err "monad-mpt timed out probing /dev/triedb — refusing to truncate a device we cannot read."
+  if (( ${#running[@]} )); then
+    if ! run "stopping active services" systemctl stop "${running[@]}"; then
+      run "restoring previous services" systemctl start "${running[@]}" || true
       rm -f "$snap_script"
-      if (( services_were_active )); then
-        run "restarting services" systemctl start monad-bft monad-execution monad-rpc || true
-      fi
       return 1
     fi
-    if (( mpt_rc != 0 )) && grep -qE 'FATAL|has not been initialised' <<<"$mpt_probe"; then
-      info "triedb not yet initialized — MF restore will --create it."
-    else
-      info "Truncating existing triedb before snapshot import (prevents 'database must be hard reset')…"
-      if ! run "truncating triedb" monad-mpt --storage /dev/triedb --truncate --yes; then
-        err "monad-mpt --truncate failed — aborting restore to avoid a half-imported DB."
-        rm -f "$snap_script"
-        if (( services_were_active )); then
-          run "restarting services" systemctl start monad-bft monad-execution monad-rpc || true
-        fi
-        return 1
-      fi
-    fi
   fi
-  info "Running $snap_script …"
-  if ! bash "$snap_script"; then
-    rm -f "$snap_script"
-    err "Snapshot restore script failed — check log on its own (it writes to /var/log/monad-snapshot* or similar)"
-    if (( services_were_active )); then
-      run "restarting services" systemctl start monad-bft monad-execution monad-rpc || true
+  # Check all three even if none were active before the download.
+  for unit in monad-bft monad-execution monad-rpc; do
+    state=$(systemctl show "$unit" -p ActiveState --value) || state=unknown
+    if [[ "$state" != inactive && "$state" != failed ]]; then
+      err "$unit is not stopped — refusing snapshot restore"
+      (( ${#running[@]} == 0 )) || run "restoring previous services" systemctl start "${running[@]}" || true
+      rm -f "$snap_script"
+      return 1
     fi
+  done
+  local mpt_probe mpt_rc=0
+  mpt_probe=$(timeout "$MPT_PROBE_TIMEOUT" monad-mpt --storage /dev/triedb 2>&1) || mpt_rc=$?
+  if (( mpt_rc != 0 )); then
+    # 0.16.7 uses the same 'not initialised' diagnostic for a device extended
+    # in place. Never truncate or import on the basis of a failed read. New
+    # disks are initialized by step_triedb_format before reaching this point.
+    err "Cannot verify initialized TrieDB (monad-mpt rc=$mpt_rc) — leaving it untouched."
+    (( ${#running[@]} == 0 )) || run "restoring previous services" systemctl start "${running[@]}" || true
+    rm -f "$snap_script"
+    return 1
+  fi
+  if (( ! triedb_populated )) && ! triedb_reports_empty "$mpt_probe"; then
+    err "TrieDB state changed during snapshot preparation; re-run to confirm the overwrite."
+    rm -f "$snap_script"
+    return 1
+  fi
+  info "Running $snap_script for $NETWORK …"
+  if ! bash "$snap_script" --network "$NETWORK"; then
+    err "Snapshot helper failed; leaving services stopped until the operator verifies TrieDB."
+    rm -f "$snap_script"
     return 1
   fi
   rm -f "$snap_script"
   ok "Snapshot restore completed"
+  if (( ${#running[@]} )); then
+    run "restoring previous services" systemctl start "${running[@]}" || return 1
+  fi
 }
 
 # ===== Step: start services (final, opt-in) =====
@@ -2031,7 +2014,7 @@ mip8_guard_blocks_start() {
   [[ -z "$fork_ts" ]] && return 1
   [[ -L /dev/triedb ]] || return 1
   command -v monad-mpt >/dev/null || return 1
-  timelines=$(ulimit -n 65536 2>/dev/null; monad-mpt --storage /dev/triedb 2>/dev/null)
+  timelines=$(ulimit -n 65536 2>/dev/null; timeout "$MPT_PROBE_TIMEOUT" monad-mpt --storage /dev/triedb 2>/dev/null)
   # A page timeline shows up as state-machine kind `monad`, primary or secondary.
   printf '%s' "$timelines" | grep -q 'State machine kind: monad' && return 1
   return 0
@@ -2040,14 +2023,14 @@ mip8_guard_blocks_start() {
 step_start_services() {
   section "Start monad services (FINAL — opt-in)"
 
-  if mip8_guard_blocks_start; then
+  if ! systemctl is-active --quiet monad-bft && mip8_guard_blocks_start; then
     err "Refusing to start: this network has a MONAD_TEN (MIP-8) hardfork scheduled, and the"
     err "database has no page-encoded timeline. monad-bft would abort at startup."
     info "Fix one of:"
-    info "  - re-run with snapshot restore (default): it imports into both timelines"
+    info "  - re-run with snapshot restore (default): it imports the network snapshot into page storage"
     info "  - or run Phase A by hand, then start:"
     info "    https://docs.monad.xyz/node-ops/upgrade-instructions/page-storage-mip-8-migration"
-    info "Verify:  monad-mpt --storage /dev/triedb   # expect Primary ethereum AND Secondary monad"
+    info "Verify:  monad-mpt --storage /dev/triedb   # expect State machine kind: monad"
     return 1
   fi
 
@@ -2786,7 +2769,7 @@ step_cve_mitigation() {
 # Written by monad-validator-setup — see docs.monad.xyz/node-ops/full-node-installation
 # monad-bft fails to start on 6.8.0-136-generic:
 #   failed to create buffer ring: Os { code: 22, kind: InvalidInput }
-# Recommended kernel: 6.8.0-134-generic
+# Consult the current Foundation kernel announcement for the replacement.
 Package: linux-image-6.8.0-136-generic linux-headers-6.8.0-136-generic linux-modules-6.8.0-136-generic linux-modules-extra-6.8.0-136-generic
 Pin: release *
 Pin-Priority: -1
@@ -2799,11 +2782,10 @@ PIN
       warn "Wrote $kpin but apt still offers 6.8.0-136 — check for a conflicting pin."
     fi
   fi
-  local running_patch
-  running_patch=$(uname -r | sed -nE 's/^[0-9]+\.[0-9]+\.[0-9]+-([0-9]+).*/\1/p')
-  if [[ "$running_patch" == "136" ]]; then
-    warn "This host is RUNNING 6.8.0-136 — monad-bft will not start on it."
-    warn "  Install 6.8.0-134-generic and reboot into it before starting the node."
+  if [[ "$(uname -r)" == "6.8.0-136-generic" ]]; then
+    warn "This host is RUNNING 6.8.0-136-generic — monad-bft will not start on it."
+    warn "Verify the current Foundation kernel announcement before scheduling the upgrade:"
+    warn "  https://github.com/monad-crypto/mf-nodeops-comms/tree/main/announcements"
   fi
 
   # algif_aead blacklist — idempotent, harmless if already present.
@@ -2831,16 +2813,18 @@ PIN
   # so apt security updates don't reboot mid-block-proposal.
   local au_conf=/etc/apt/apt.conf.d/50unattended-upgrades
   if [[ -f "$au_conf" ]]; then
-    if grep -qE '^[[:space:]]*Unattended-Upgrade::Automatic-Reboot[[:space:]]+"false"' "$au_conf"; then
+    local reboot_key='^[[:space:]]*(//[[:space:]]*)?Unattended-Upgrade::Automatic-Reboot[[:space:]]+"[^"]*"[[:space:]]*;'
+    if grep -qE '^[[:space:]]*Unattended-Upgrade::Automatic-Reboot[[:space:]]+"false"' "$au_conf" &&
+       ! grep -qE '^[[:space:]]*Unattended-Upgrade::Automatic-Reboot[[:space:]]+"(true|1|yes|on)"' "$au_conf"; then
       ok "unattended-upgrades auto-reboot already disabled"
     elif (( DRY_RUN )); then
       echo "  ${C_DIM}[dry-run] disable Unattended-Upgrade::Automatic-Reboot in $au_conf${C_RESET}"
     else
       # Replace any existing Automatic-Reboot setting, or append.
-      if grep -qE 'Unattended-Upgrade::Automatic-Reboot' "$au_conf"; then
-        sed -i -E 's|^[[:space:]]*//?[[:space:]]*Unattended-Upgrade::Automatic-Reboot[[:space:]]+"[^"]*"[[:space:]]*;|Unattended-Upgrade::Automatic-Reboot "false";|' "$au_conf"
+      if grep -qE "$reboot_key" "$au_conf"; then
+        sed -i -E "s|${reboot_key}|Unattended-Upgrade::Automatic-Reboot \"false\";|" "$au_conf" || return 1
       else
-        printf '\nUnattended-Upgrade::Automatic-Reboot "false";\n' >> "$au_conf"
+        printf '\nUnattended-Upgrade::Automatic-Reboot "false";\n' >> "$au_conf" || return 1
       fi
       ok "Disabled unattended-upgrades automatic reboot"
     fi
@@ -2954,11 +2938,15 @@ monad_network_target() {
 step_monad_install() {
   section "Monad package"
 
+  local sources_file=/etc/apt/sources.list.d/category-labs.sources
   # Already installed?
   if dpkg -l monad 2>/dev/null | grep -qE '^.i  monad'; then
     local cur
     cur=$(dpkg-query -W -f='${Version}' monad)
     ok "monad already installed (version $cur)"
+    if [[ -f "$sources_file" ]] && ! archive_key_matches "$MONAD_APT_KEYRING"; then
+      run "updating verified Category Labs archive key" install_archive_key || return 1
+    fi
     # A re-run used to return here without looking at the hold, so a package left unheld stayed
     # unheld — and the repo carries every network's versions, so a plain `apt upgrade` then
     # installs whatever is newest, approved for this network or not. The fresh-install path
@@ -2966,7 +2954,8 @@ step_monad_install() {
     if ! dpkg -l monad 2>/dev/null | grep -qE '^hi  monad'; then
       # run() returns success under --dry-run without running anything, so only claim the pin
       # when it was applied.
-      if run "holding monad package version" apt-mark hold monad && (( DRY_RUN == 0 )); then
+      run "holding monad package version" apt-mark hold monad || return 1
+      if (( DRY_RUN == 0 )); then
         ok "monad pinned at $cur (apt-mark hold)"
       fi
     fi
@@ -2982,7 +2971,10 @@ step_monad_install() {
       info "Do not downgrade unless the Foundation says so for this version; check its announcements."
     elif [[ -n "$target" && "$target" != "$cur" ]]; then
       warn "${NETWORK} target per docs.monad.xyz/networks.json is monad=${target}; installed ${cur}."
-      info "Read the upgrade page for ${target} first, then:"
+      info "Follow the upgrade instructions (including signing-key rotation where applicable):"
+      info "  https://docs.monad.xyz/node-ops/upgrade-instructions/v${target}"
+      info "  Verify archive primary fingerprint: $MONAD_APT_KEY_FINGERPRINT"
+      info "  sudo apt-get update"
       info "  apt install --reinstall monad=${target} -y --allow-change-held-packages && apt-mark hold monad"
     elif [[ -z "$target" ]]; then
       local candidate=""
@@ -2995,16 +2987,24 @@ step_monad_install() {
     return 0
   fi
 
+  local target_version="$MONAD_PKG_VERSION"
+  if [[ -z "$target_version" ]]; then
+    target_version=$(monad_network_target)
+    if [[ -z "$target_version" ]]; then
+      err "Cannot verify the approved package version for $NETWORK in docs.monad.xyz/networks.json."
+      err "Retry or set MONAD_PKG_VERSION to the version in the verified network announcement."
+      return 1
+    fi
+  fi
+  info "Package target for $NETWORK: monad=$target_version"
+
   # Install apt repo + key. Use a strict order: key first, sources file ONLY
   # after the key is on disk, apt-get update last. If any step fails, do not
   # leave a half-configured state (broken sources file pointing at a repo with
   # no valid key) for the next run to trip on.
-  local sources_file=/etc/apt/sources.list.d/category-labs.sources
-  # Re-fetch key whenever the keyring is missing OR empty, even if sources_file
-  # exists — this recovers from a previous run where the curl failed but the
-  # sources file got written anyway (happened with the old GPG URL going 403).
+  # Re-fetch when the keyring is missing, invalid, or still contains the retired key.
   local need_key=0 need_sources=0
-  if [[ ! -s "$MONAD_APT_KEYRING" ]]; then need_key=1; fi
+  if ! archive_key_matches "$MONAD_APT_KEYRING"; then need_key=1; fi
   if [[ ! -f "$sources_file" ]]; then need_sources=1; fi
 
   if (( DRY_RUN )); then
@@ -3015,13 +3015,8 @@ step_monad_install() {
     if (( need_key )); then
       info "Adding Monad apt signing key: $MONAD_APT_KEY_URL"
       mkdir -p "$(dirname "$MONAD_APT_KEYRING")"
-      # ASCII-armored key (.asc) — dearmor to keyring binary format apt expects.
-      # If this fails, clean up so the next run retries from scratch.
-      if ! run "fetching + dearmoring signing key" bash -c \
-          "curl -fsSL '${MONAD_APT_KEY_URL}' | gpg --dearmor --yes -o '$MONAD_APT_KEYRING'"; then
-        rm -f "$MONAD_APT_KEYRING"   # don't leave an empty/partial keyring
-        err "Could not fetch the apt signing key — aborting monad install."
-        err "Check network, then verify the URL: ${MONAD_APT_KEY_URL}"
+      if ! install_archive_key; then
+        err "Archive key download, fingerprint verification or installation failed."
         return 1
       fi
       ok "Signing key installed at $MONAD_APT_KEYRING"
@@ -3051,91 +3046,6 @@ EOF
     fi
   fi
 
-  # Resolve final install target. Sources of truth, in priority order:
-  #   1. MONAD_PKG_VERSION env (operator pinned explicitly)
-  #   2. docs.monad.xyz/networks.json — MF's machine-readable PER-NETWORK target.
-  #      Since 0.15.x testnet and mainnet deliberately run different versions
-  #      (testnet 0.15.2 / mainnet 0.15.1), a network-agnostic "latest" is wrong.
-  #   3. GitHub releases/latest (network-agnostic; excludes pre-releases)
-  #   4. apt-cache candidate (fallback when both unreachable) — BUT only
-  #      if it's not a pre-release suffix (~rc, ~beta, ~alpha, ~dev).
-  #      apt's "Candidate" greedily picks the highest version including RCs;
-  #      auto-installing an RC silently is a footgun.
-  local target_version=""
-  if [[ -n "$MONAD_PKG_VERSION" ]]; then
-    target_version="$MONAD_PKG_VERSION"
-    info "Installing pinned version: monad=${target_version}"
-  else
-    # --- 2. per-network target from MF ---
-    local net_target=""
-    net_target=$(monad_network_target)
-    if [[ -n "$net_target" ]]; then
-      target_version="$net_target"
-      info "Target for ${C_BOLD}${NETWORK}${C_RESET} per docs.monad.xyz/networks.json: monad=${C_BOLD}${target_version}${C_RESET}"
-    fi
-
-    if [[ -z "$target_version" ]]; then
-    local gh_latest=""
-    if command -v curl >/dev/null 2>&1; then
-      # GitHub API rejects unauthenticated requests without User-Agent with
-      # 403 Forbidden — set a recognisable UA so they don't 403 us.
-      gh_latest=$(curl -fsS -m 5 \
-        -H 'Accept: application/vnd.github+json' \
-        -H 'User-Agent: BeeHive/monad-tools' \
-        https://api.github.com/repos/category-labs/monad-bft/releases/latest 2>/dev/null \
-        | grep -oE '"tag_name":[^,]+' | head -1 \
-        | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+([-~][a-z0-9.]+)?' | sed 's/^v//')
-    fi
-    if [[ -n "$gh_latest" ]]; then
-      target_version="$gh_latest"
-      info "Latest stable from GitHub: monad=${C_BOLD}${target_version}${C_RESET}"
-    else
-      info "GitHub API unreachable — falling back to apt-cache candidate"
-      local candidate=""
-      candidate=$(apt-cache policy monad 2>/dev/null | awk '/Candidate:/ {print $2; exit}')
-      if [[ -z "$candidate" || "$candidate" == "(none)" ]]; then
-        err "Could not determine a monad version to install."
-        err "Neither networks.json, GitHub releases/latest nor apt-cache returned a usable version."
-        err "Pin manually: MONAD_PKG_VERSION=X.Y.Z ./monad-validator-setup ..."
-        return 1
-      fi
-      if [[ "$candidate" =~ ~(rc|alpha|beta|dev|pre) ]]; then
-        err "Apt repo candidate is a PRE-RELEASE: $candidate"
-        err "Refusing to auto-install pre-release. Either:"
-        err "  - Pin a stable version: MONAD_PKG_VERSION=$(echo "$candidate" | sed 's/~.*//') ./monad-validator-setup ..."
-        err "  - Explicitly opt in to the RC: MONAD_PKG_VERSION=$candidate ./monad-validator-setup ..."
-        return 1
-      fi
-      target_version="$candidate"
-      info "Apt repo candidate: monad=${C_BOLD}${target_version}${C_RESET}"
-    fi
-    fi
-
-    # Mainnet guard: only needed when the version came from a NETWORK-AGNOSTIC
-    # source (GitHub releases/latest or apt candidate). Mainnet routinely runs a
-    # version BEHIND testnet, so installing the global latest can put the node
-    # ahead of the network. When networks.json already gave us the mainnet-
-    # specific target there is nothing to second-guess, so we skip the prompt.
-    # NOTE: confirm() auto-answers Yes under --non-interactive, so an unattended
-    # run must NOT be allowed to proceed on a guessed mainnet version — bail out
-    # explicitly and make the operator pin it.
-    if [[ "$NETWORK" == "mainnet" && -z "$net_target" ]]; then
-      warn "Auto-detected monad=${target_version} for MAINNET from a network-agnostic source."
-      warn "Mainnet often lags testnet — verify ${target_version} matches the mainnet"
-      warn "version at docs.monad.xyz/networks.json."
-      warn "To pin explicitly: MONAD_PKG_VERSION_MAINNET=X.Y.Z ./monad-validator-setup ..."
-      if (( NON_INTERACTIVE )); then
-        err "Refusing to auto-install a guessed version on MAINNET in --non-interactive mode."
-        err "Re-run with MONAD_PKG_VERSION_MAINNET=<correct mainnet version>."
-        return 1
-      fi
-      if ! confirm "Proceed installing monad=${target_version} on mainnet?"; then
-        err "Aborted. Re-run with MONAD_PKG_VERSION_MAINNET=<correct mainnet version>."
-        return 1
-      fi
-    fi
-  fi
-
   if (( DRY_RUN )); then
     echo "  ${C_DIM}[dry-run] apt install monad=${target_version}${C_RESET}"
     return 0
@@ -3155,7 +3065,7 @@ EOF
   # bump the version mid-epoch. Operators can `apt-mark unhold monad` to
   # upgrade deliberately during a planned maintenance window.
   if ! dpkg -l monad 2>/dev/null | grep -qE '^hi  monad'; then
-    run "holding monad package version" apt-mark hold monad || true
+    run "holding monad package version" apt-mark hold monad || return 1
     ok "monad pinned at $(dpkg-query -W -f='${Version}' monad) (apt-mark hold)"
   else
     ok "monad already on hold"
@@ -3715,6 +3625,10 @@ do_uninstall() {
   warn "which FAILS if the monad user was already deleted — do apt purge"
   warn "BEFORE userdel, never the other way around. --uninstall-deep handles"
   warn "that ordering for you."
+  if (( DRY_RUN )); then
+    info "[dry-run] Would remove installer configuration and reload sysctl and udev."
+    return 0
+  fi
   confirm "Continue with config-only removal?" || { info "Aborted."; exit 0; }
 
   # /etc/sysctl.d/99-monad-validator.conf is from older script versions —
@@ -3741,10 +3655,9 @@ do_uninstall_deep() {
   warn "  - all config files this installer wrote"
   warn "  - the monad apt package (apt-mark unhold + apt purge)"
   warn "  - the monad system user + /home/monad"
-  warn "  - validator keys + KEYSTORE_PASSWORD backups"
+  warn "  - validator keys under /home/monad"
   warn ""
-  warn "Does NOT touch: chrony, ufw, otelcol, kernel parameters from monad pkg's"
-  warn "                90-monad-network-buffer.conf (it's removed by apt purge)."
+  warn "  - otelcol if installed. Backups in /opt/monad/backup are preserved."
   if ! confirm_destructive "Wipe the monad install?"; then
     info "Aborted."
     exit 0
@@ -3753,7 +3666,7 @@ do_uninstall_deep() {
   # Stop services first — if monad-bft is running, files are locked / busy
   for s in monad-rpc monad-bft monad-execution monad-cruft.timer monad-mpt otelcol; do
     if systemctl is-active --quiet "$s" 2>/dev/null; then
-      run "stopping $s" systemctl stop "$s" || true
+      run "stopping $s" systemctl stop "$s" || return 1
     fi
     if systemctl is-enabled --quiet "$s" 2>/dev/null; then
       run "disabling $s" systemctl disable "$s" || true
@@ -3763,7 +3676,7 @@ do_uninstall_deep() {
   # Apt purge BEFORE userdel — see comment above the function.
   if dpkg -l monad 2>/dev/null | grep -qE '^.i  monad'; then
     run "apt-mark unhold monad" apt-mark unhold monad || true
-    run "apt purge monad" apt-get purge -y monad || warn "apt purge monad failed; the monad user / cron entry may need cleanup"
+    run "apt purge monad" apt-get purge -y monad || { err "Monad purge failed; preserving its user and home."; return 1; }
   fi
   if dpkg -l otelcol 2>/dev/null | grep -qE '^.i  otelcol'; then
     run "apt-mark unhold otelcol" apt-mark unhold otelcol || true
@@ -3852,29 +3765,34 @@ EOF
   fi
 
   local failed=()
-  step_preflight             || failed+=("preflight")
-  step_dependencies          || failed+=("dependencies")
-  step_monad_user            || failed+=("monad-user")
-  step_triedb_partition      || failed+=("triedb-partition")
+  step_preflight       || return 1
+  step_dependencies    || return 1
+  step_monad_user      || return 1
+  step_triedb_partition || return 1
   step_ulimits               || failed+=("ulimits")
   step_io_scheduler          || failed+=("io-scheduler")
-  step_triedb_symlink        || failed+=("triedb-symlink")
+  step_triedb_symlink        || return 1
   step_cve_mitigation        || failed+=("cve-mitigation")
   step_chrony                || failed+=("chrony")
-  step_monad_install         || failed+=("monad-install")
-  step_triedb_format         || failed+=("triedb-format")
-  step_config_files          || failed+=("config-files")
-  step_node_toml_customize   || failed+=("node-toml-customize")
-  step_generate_keys         || failed+=("generate-keys")
-  step_sign_name_record      || failed+=("sign-name-record")
+  step_monad_install || { err "Stopping before TrieDB initialization: package setup failed."; return 1; }
+  local triedb_ready=1
+  step_triedb_format || { failed+=("triedb-format"); triedb_ready=0; }
+  step_config_files || return 1
+  step_node_toml_customize || return 1
+  step_generate_keys || return 1
+  step_sign_name_record || return 1
   step_cruft_timer           || failed+=("cruft-timer")
   step_otelcol_install       || failed+=("otelcol-install")
   step_otelcol_enable        || failed+=("otelcol-enable")
   step_firewall              || failed+=("firewall")
   step_iptables_ddos         || failed+=("iptables-ddos")
   step_monitoring            || failed+=("monitoring")
-  step_snapshot_restore      || failed+=("snapshot-restore")
-  step_start_services        || failed+=("start-services")
+  if (( triedb_ready )) && step_snapshot_restore; then
+    step_start_services || failed+=("start-services")
+  else
+    failed+=("snapshot-restore")
+    warn "Skipping service startup after a failed snapshot restore."
+  fi
   # VDP OTel push MUST come AFTER services start — the MF setup script's
   # verify step (`secp_key not found in metrics`) reads localhost:8889/metrics,
   # which is empty until monad-bft is running AND has emitted at least one

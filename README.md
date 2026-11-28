@@ -1,14 +1,16 @@
 # monad-tools
 
-Operator tooling for Monad validator nodes, by [BeeHive](https://bee-hive.work). Single-file bash scripts, zero external dependencies for the diagnostic one, opinionated defaults that match what we run in production.
+Operator tools for Monad full nodes and validators, maintained by [BeeHive](https://bee-hive.work).
 
-| Tool | What |
+| Operator task | Command and guide |
 |---|---|
-| **[monad-doctor](doctor/)** | Pre-flight readiness check — hardware/OS/network/security/monad/VDP in 30 seconds, JSON output, exits 0/1/2. Extended fix hints (Quick fix / Auto / Verify / Why) on every FAIL & WARN. |
-| **[monad-validator-setup](validator-setup/)** | **Fresh-server-to-running-validator** in one command — **25 steps**, including snapshot restore (default ON) and Foundation CVE mitigation (`algif_aead` blacklist + `unattended-upgrades` no-auto-reboot). Defaults to **full-node template** (per docs validator-installation — validators are promoted from a full node after on-chain stake); `--validator` opts into validator template. Auto-detects monad version from GitHub releases/latest, otelcol sha256-verified, UFW SSH-port auto-detect, end-to-end verified on a fresh Hetzner box. |
-| **[monad-watchdog](watchdog/)** | Cron recovery for the **`local timeout` deadlock** — a full-node that drops below its upstream-validator target freezes and can't self-recover. Detects it via RPC freeze/gap (statesync-aware, never restarts on a blind 0), restarts services with cooldown + escalation, and **refuses to restart a validator that is in the active set** (decided on `self_stake_bps`, with the node.toml beneficiary only as a fallback). |
+| Check hardware, node health and the installed version | [monad-doctor](doctor/) supports terminal and JSON output. |
+| Install or restore a node | [monad-validator-setup](validator-setup/) selects the network package and checks the existing TrieDB before restoration. |
+| Monitor a stalled full node | [monad-watchdog](watchdog/) checks the node role, sync state and a same-chain reference before recovery. |
+| Delegate MON | [monad-delegate](staking/) checks the validator, balance and simulated call. A dry run is the default. |
 
-Companion repo: [BeeHiveTeam/monad-grafana](https://github.com/BeeHiveTeam/monad-grafana) — Prometheus + Grafana + node_exporter monitoring stack (4 containers, Grafana dashboard, `--public` flag for browser access). Installs in one command.
+Run the fixture suites from the repository root with `python3 -B tests/test_node_tools.py` and `python3 -B validator-setup/test_setup.py`.
+For Prometheus metrics, alerts and dashboards, see [monad-grafana](https://github.com/BeeHiveTeam/monad-grafana).
 
 ---
 

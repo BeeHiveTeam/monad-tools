@@ -57,7 +57,7 @@ $ sudo ./monad-doctor --quick
   ✓ monad.user                     monad system user exists (1001:1001)
   ✓ monad.triedb                   /dev/triedb → /dev/nvme1n1p1
   ✓ monad.version                  installed=0.16.3 = testnet target
-  ✓ monad.upstream                 matches GitHub latest stable (v0.14.3)
+  ✓ monad.upstream                 matches testnet target v0.16.3
   ✓ monad.authudp                  Auth UDP active (wireauth sessions in logs)
   ✓ monad.authudp-cfg              node.toml has all Auth UDP keys in correct sections
 
@@ -147,10 +147,10 @@ sudo ./monad-doctor --no-color            # plain text (CI)
 | Section | Checks |
 |---|---|
 | **HARDWARE** (16) | `host.bare-metal` (systemd-detect-virt) · CPU physical cores (excludes SMT threads) · **`cpu.smt`** (must be disabled in BIOS per docs) · CPU base clock ≥4.5 GHz · AVX-512 / AVX2 · RAM ≥32 GB · swap not in use · NVMe count + total · **disk topology** (`os-raid` / `os-single` / `triedb` / `swap-only` / `unused` / `other`) · **`disk.lba.<dev>`** (triedb must be 512-byte LBA per docs) · IO scheduler `mq-deadline` on triedb · disk space on / (≥500 GB) · triedb device size (≥1.7 TB) · IOPS via fio (skipped if monad-bft active to avoid stomping production IO) |
-| **OS** (8) | Distro **Ubuntu 24.04+** (apt repo only ships `noble`) · **kernel ≥6.8.0-60** + reject buggy `6.8.0-{56..59}` range · `LimitNOFILE` on monad-bft.service · `fs.file-max` · `net.core.rmem_max/wmem_max` · `vm.swappiness` · NTP (chrony preferred) |
+| **OS** (8) | Distro **Ubuntu 24.04+** (apt repo only ships `noble`) · **Ubuntu generic kernel baseline 6.8.0-149 (MF-14)** + reject buggy `6.8.0-{56..59}` range · `LimitNOFILE` on monad-bft.service · `fs.file-max` · `net.core.rmem_max/wmem_max` · `vm.swappiness` · NTP (chrony preferred) |
 | **NETWORK** (8) | Public IP · NAT detect · **bandwidth ≥300 Mbit/s** (validator) / 100 Mbit/s (full-node) via ethtool · port 8000/tcp · 8000/udp · 8001/udp (proto-aware!) · ufw rules cover all required port/proto pairs |
 | **SECURITY** (10) | SSH `PasswordAuthentication` · `PermitRootLogin` (softened to INFO when PasswordAuth=no) · unattended-upgrades **with `Automatic-Reboot=false`** (not full disable — security patches still applied) · fail2ban · **`rpc.exposure`** (UFW 8080/8081 publicly open = VDP violation) · **`iptables.udp-filter`** (`-m length 0:1400` per docs) · **`cve.2026-31431`** (algif_aead blacklist per Foundation 4/30) · `deps.nvme-cli` (utility for fix commands) |
-| **MONAD** (15) | system user `monad` · `/dev/triedb` symlink · **`monad.triedb-udev`** (`/etc/udev/rules.d/99-triedb.rules` with `SYMLINK+="triedb"` so symlink survives reboot) · **`monad.cruft-timer`** (hourly artifact cleanup, ships with package) · package state (incl. apt hold) · current vs available version · **`monad.upstream`** (GitHub releases/latest, independent of apt cache) · Auth UDP active (wireauth log entries) · 4 Auth UDP keys in `node.toml` in **correct TOML sections** (`[peer_discovery]` and `[network]`) · **`monad.authudp-peers`** (count unique peers in recent keepalives — ≥5 healthy, 1-4 WARN, 0 INFO) · **VDP**: `vdp.mf-pull` (the client's `:9143` answers and the first matching ufw rule lets the Foundation's scraper `84.32.32.227` in — order matters, a `deny 9143/tcp` above the allow blocks it; override with `MF_SCRAPER_IP`) · `vdp.otel-push` (INFO: a running collector still pushes to `otel-external.monadinfra.com` — deprecated, testnet decommission 2026-10-26) · **`validator.registration`** (reads `self_stake_bps`: PASS in the active set, INFO registered-but-not-admitted, SKIP when the series is absent — a full-node does not publish it, and absent is not "unregistered") |
+| **MONAD** (15) | system user `monad` · `/dev/triedb` symlink · **`monad.triedb-udev`** (`/etc/udev/rules.d/99-triedb.rules` with `SYMLINK+="triedb"` so symlink survives reboot) · **`monad.cruft-timer`** (hourly artifact cleanup, ships with package) · package state (incl. apt hold) · current vs available version · **`monad.upstream`** (approved version for the local network from the Foundation manifest) · Auth UDP active (wireauth log entries) · 4 Auth UDP keys in `node.toml` in **correct TOML sections** (`[peer_discovery]` and `[network]`) · **`monad.authudp-peers`** (count unique peers in recent keepalives — ≥5 healthy, 1-4 WARN, 0 INFO) · **VDP**: `vdp.mf-pull` (the client's `:9143` answers and the first matching ufw rule lets the Foundation's scraper `84.32.32.227` in — order matters, a `deny 9143/tcp` above the allow blocks it; override with `MF_SCRAPER_IP`) · `vdp.otel-push` (INFO: a running collector still pushes to `otel-external.monadinfra.com` — deprecated, testnet decommission 2026-10-26) · **`validator.registration`** (reads `self_stake_bps`: PASS for positive reported stake share, INFO for zero pending on-chain verification, SKIP for unavailable or invalid samples) |
 
 ## Exit codes
 
@@ -180,7 +180,7 @@ sudo CPU_CORES_REC=24 RAM_GB_REC=192 NVME_IOPS_REC=800000 ./monad-doctor
 | Variable | Default | Source |
 |---|---|---|
 | `UBUNTU_VERSION_MIN` | `24.04` | docs (apt repo ships only `noble`) |
-| `KERNEL_MIN` / `KERNEL_MIN_PATCH` | `6.8.0` / `60` | docs (≥6.8.0-60) |
+| `KERNEL_MIN` / `KERNEL_MIN_PATCH` | `6.8.0` / `149` | MF-14 Ubuntu generic baseline |
 | `KERNEL_BUGGY_PATCHES` | `"56 57 58 59"` | docs (known hang bug) |
 | `CPU_CORES_MIN` | `16` | docs |
 | `CPU_GHZ_MIN` | `4.5` | docs |

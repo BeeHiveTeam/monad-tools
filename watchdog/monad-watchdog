@@ -22,7 +22,7 @@
 #     can't help a node that is already processing blocks, it would only discard
 #     progress. The local node RPC is read directly on the host and guarded — if
 #     the RPC is unreachable we ALERT and do nothing (never restart on a blind 0).
-#   * Session count is read LOCALLY from otelcol (:8889/metrics), NOT from
+#   * Session count is read from native client metrics (:9143/metrics), NOT from
 #     Prometheus (which may be remote or absent on a clean validator). It is
 #     used only as alert CONTEXT — it NEVER triggers a restart by itself. If it
 #     is unreadable we simply omit it; the RPC signals still drive the decision.
@@ -42,19 +42,17 @@ RPC="${RPC:-http://localhost:8080}"                   # local node RPC
 # spams "N blocks behind" forever (testnet ahead) or makes the lag detector silently dead
 # (testnet behind → GAP negative → threshold never trips). Resolve from the local chain_id
 # unless the operator pinned NET_RPC explicitly.
-chain_id_local() {
-  curl -s -m5 -X POST "$RPC" -H 'Content-Type: application/json' \
-    --data '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' 2>/dev/null \
-    | grep -oiE '"result":"0x[0-9a-f]+"' | grep -oiE '0x[0-9a-f]+'
+# Return a single Ethereum quantity from a successful HTTP request.
+rpc_quantity() {
+  local url=$1 method=$2 result
+  [[ -n "$url" ]] || return 1
+  result=$(curl -fsS -m5 -X POST "$url" -H 'Content-Type: application/json' \
+    --data "{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":[],\"id\":1}" 2>/dev/null |
+    grep -oiE '"result"[[:space:]]*:[[:space:]]*"0x[0-9a-f]+"' | grep -oiE '0x[0-9a-f]+') || return 1
+  [[ "$result" =~ ^0[xX][0-9a-fA-F]{1,15}$ ]] || return 1
+  printf '%d\n' "$result"
 }
-if [ -z "${NET_RPC:-}" ]; then
-  case "$(chain_id_local)" in
-    0x279f|0x279F) NET_RPC="https://testnet-rpc.monad.xyz" ;;   # 10143 testnet
-    0x8f|0x8F)     NET_RPC="https://rpc.monad.xyz" ;;           # 143 mainnet
-    *)             NET_RPC="" ;;                                # unknown → gap check disabled below
-  esac
-fi
-OTEL="${OTEL:-http://127.0.0.1:8889/metrics}"         # LOCAL otelcol exporter (no Prometheus dep)
+OTEL="${OTEL:-http://127.0.0.1:9143/metrics}"         # native client metrics; override for older collectors
 SERVICES="${SERVICES:-monad-bft monad-execution monad-rpc}"
 
 # Restart triggers (RPC-derived only):
@@ -102,6 +100,7 @@ Environment:
   MIN_ADVANCE               blocks the local head must gain per run (default 50)
   GAP_ALERT                 blocks behind the network head that is unhealthy
   RESTART_COOLDOWN          minimum seconds between restarts (default 1800)
+  NODE_MODE                 fullnode for a known full node that omits its stake series
   ALLOW_VALIDATOR_RESTART   1 to permit restarts on a validator (default 0)
   STATE_DIR                 where the last-seen height is kept
   ALERT_WEBHOOK             optional webhook for alerts
@@ -117,19 +116,32 @@ case "${1-}" in
   *) printf 'monad-watchdog: unknown argument %s\n\n' "$1" >&2; usage >&2; exit 2 ;;
 esac
 
-# ---- state -----------------------------------------------------------------
-# A watchdog that cannot keep state cannot see a freeze: the previous height
-# reads as 0 every run, so the delta equals the whole block number and "frozen"
-# never fires. That failure is silent and permanent, so it is fatal here rather
-# than something to carry on through.
-if ! mkdir -p "$STATE_DIR" 2>/dev/null || ! : > "$STATE_DIR/.probe" 2>/dev/null; then
-  printf 'monad-watchdog: state dir %s is not writable — refusing to run blind.\n' "$STATE_DIR" >&2
-  printf '  Without it the previous height reads as 0 and a frozen node looks healthy.\n' >&2
-  printf '  Create it, fix its permissions, or point STATE_DIR somewhere writable.\n' >&2
+if ! mkdir -p -- "$STATE_DIR" || ! exec 9>"$STATE_DIR/.lock"; then
+  printf 'monad-watchdog: cannot open state directory %s\n' "$STATE_DIR" >&2
   exit 3
 fi
-rm -f "$STATE_DIR/.probe"
+flock -n -E 75 9 || {
+  rc=$?
+  if [[ "$rc" == 75 ]]; then echo "another watchdog check is running"; exit 0; fi
+  exit 3
+}
 
+write_state() {
+  local path=$1 tmp
+  tmp=$(mktemp -- "$path.XXXXXXXX") || return 1
+  if printf '%s\n' "$2" > "$tmp" && mv -fT -- "$tmp" "$path"; then return 0; fi
+  rm -f -- "$tmp"
+  return 1
+}
+
+LOCAL_CHAIN=$(rpc_quantity "$RPC" eth_chainId)
+if [[ -z "${NET_RPC:-}" ]]; then
+  case "$LOCAL_CHAIN" in
+    10143) NET_RPC=https://testnet-rpc.monad.xyz ;;
+    143) NET_RPC=https://rpc.monad.xyz ;;
+    *) NET_RPC="" ;;
+  esac
+fi
 ts()  { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
 log() { echo "$(ts) $*"; }
 alert() {
@@ -139,33 +151,24 @@ alert() {
     --data "{\"text\":\"[monad-watchdog $(hostname)] $*\"}" >/dev/null 2>&1 || true
 }
 
-rpc_block() {
-  # Empty endpoint (unknown chain) → no reference height, callers treat as "no data".
-  [ -n "$1" ] || return 0
-  # Extract the `result` field specifically and accept UPPERCASE hex: a proxy/CDN returning
-  # `0x2EF127F` used to match only `0x2` here, yielding LOCAL=2 and a bogus "frozen" verdict
-  # that restarted a perfectly healthy node.
-  curl -s -m5 -X POST "$1" -H 'Content-Type: application/json' \
-    --data '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' \
-    | sed -n 's/.*"result"[[:space:]]*:[[:space:]]*"\(0[xX][0-9a-fA-F]*\)".*/\1/p' | head -1
-}
-# read a single gauge value from the local otelcol exposition. The metric line
-# is `name{labels} value timestamp`, so anchor on name + `{` or space, then the
-# value is field 2 after awk splits on whitespace.
-#
-# Prometheus renders large gauge values in scientific notation
-# (e.g. block height 34688141 → "3.4688141e+07"). Bash arithmetic and the
-# `${var%%.*}` truncation callers use would mangle that ("3.46…" → "3"), so we
-# normalize to a plain integer here via printf "%.0f". All gauges read by this
-# watchdog (session counts, statesync_syncing 0/1, ledger block_num) are
-# integer-valued, so rounding is exact.
+# Take one snapshot. A missing series in valid metrics is distinct from an
+# unreachable collector, an invalid value or multiple matching label sets.
+METRICS=$(curl -fsS -m5 "$OTEL" 2>/dev/null) || METRICS=""
 otel_gauge() {
-  curl -s -m5 "$OTEL" 2>/dev/null \
-    | grep -E "^$1[ {]" | head -1 \
-    | awk '{ if ($2 == "") exit; printf "%.0f\n", $2 }'
+  [[ -n "$METRICS" ]] || return 2
+  awk -v name="$1" '
+    $0 ~ ("^" name "([[:space:]{]|$)") {
+      found++
+      sub(/^[^{[:space:]]+(\{.*\})?[[:space:]]+/, "")
+      if ($1 ~ /^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ &&
+          $1+0 < 1e18 && $1+0 == int($1+0)) value = sprintf("%.0f", $1)
+    }
+    END {
+      if (!found) exit 1
+      if (found != 1 || value == "") exit 2
+      print value
+    }' <<< "$METRICS"
 }
-# established sessions only — read locally, no Prometheus dependency
-otel_transport_sessions() { otel_gauge 'monad_wireauth_udp_state_transport_sessions'; }
 
 # ---- validator safety gate (point 4) ----
 # FAIL-CLOSED: an unreadable / missing node.toml must NOT disable the gate. Previously the
@@ -174,41 +177,37 @@ otel_transport_sessions() { otel_gauge 'monad_wireauth_udp_state_transport_sessi
 # protection and the watchdog would restart an ACTIVE VALIDATOR — the exact thing this gate
 # exists to prevent. When we cannot tell, we assume validator and refuse to restart.
 #
-# `beneficiary` is a PAYOUT address, not a statement about consensus. A full-node may set one,
-# and a validator that is registered but not yet in the active set has one too — on such a node
-# the heuristic blocks a restart that is entirely safe, disabling the recovery this script exists
-# for. The chain publishes the real answer: monad_state_node_state_self_stake_bps ("Self stake in
-# basis points"), which is >0 only while the node is in the active set. Use it first and fall back
-# to the heuristic only when the metric cannot be read at all.
+# A positive stake share protects a validator. Zero (a rounded gauge) and a
+# missing sample do not establish membership. Require a single explicitly
+# configured zero beneficiary before allowing the normal full-node path.
 GATE_BLOCK_RESTART=0
 if [ "$ALLOW_VALIDATOR_RESTART" != "1" ]; then
-  SELF_BPS=$(otel_gauge 'monad_state_node_state_self_stake_bps')
-  if [ -n "$SELF_BPS" ] && [ "$SELF_BPS" -gt 0 ] 2>/dev/null; then
-    log "self_stake_bps=$SELF_BPS → node IS in the active validator set. Will NOT auto-restart."
-    log "  override with ALLOW_VALIDATOR_RESTART=1 (WARNING: restart in a proposal slot drops blocks)."
-    GATE_BLOCK_RESTART=1
-  elif [ -n "$SELF_BPS" ]; then
-    log "self_stake_bps=0 → not in the active set; a restart drops no blocks. Gate open."
-  elif [ -r "$NODE_TOML" ]; then
-    BEN=$(grep -E '^\s*beneficiary' "$NODE_TOML" 2>/dev/null | grep -oiE '0x[0-9a-f]+' | head -1)
-    if [ -n "$BEN" ] && [ "$BEN" != "0x0000000000000000000000000000000000000000" ]; then
-      log "node.toml beneficiary=$BEN (non-burn) → looks like a VALIDATOR. Will NOT auto-restart."
-      log "  override with ALLOW_VALIDATOR_RESTART=1 (WARNING: restart in a proposal slot drops blocks)."
-      GATE_BLOCK_RESTART=1
-    fi
-  else
-    log "ALERT: node.toml not readable at $NODE_TOML — cannot tell validator from full-node."
-    log "  Assuming VALIDATOR (fail-closed). Will NOT auto-restart."
-    log "  Fix the path/permissions, or set ALLOW_VALIDATOR_RESTART=1 if this is a full-node."
+  stake_rc=0
+  SELF_BPS=$(otel_gauge 'monad_state_node_state_self_stake_bps') || stake_rc=$?
+  BEN=$(sed -nE 's/^[[:space:]]*beneficiary[[:space:]]*=[[:space:]]*"([0-9a-fA-Fx]+)"[[:space:]]*(#.*)?$/\1/p' "$NODE_TOML" 2>/dev/null)
+  if [[ "$BEN" != 0x0000000000000000000000000000000000000000 ||
+        ( "$SELF_BPS" != 0 && ( "$stake_rc" != 1 || "${NODE_MODE:-auto}" != fullnode ) ) ||
+        "${NODE_MODE:-auto}" == validator ]]; then
+    log "validator or unconfirmed role (stake_bps=${SELF_BPS:-unknown}); automatic restart blocked."
     GATE_BLOCK_RESTART=1
   fi
 fi
 
 # ---- gather RPC signals (authoritative restart triggers) ----
-LOCAL_HEX=$(rpc_block "$RPC");    LOCAL=$(printf '%d' "$LOCAL_HEX" 2>/dev/null || echo 0)
-HEAD_HEX=$(rpc_block "$NET_RPC"); HEAD=$(printf '%d' "$HEAD_HEX" 2>/dev/null || echo 0)
-PREV=$(cat "$STATE_FILE" 2>/dev/null || echo 0)
-[ "$LOCAL" -gt 0 ] && echo "$LOCAL" > "$STATE_FILE"
+LOCAL=$(rpc_quantity "$RPC" eth_blockNumber) || LOCAL=0
+HEAD=0
+if [[ -n "$LOCAL_CHAIN" && -n "$NET_RPC" ]] &&
+   [[ "$(rpc_quantity "$NET_RPC" eth_chainId)" == "$LOCAL_CHAIN" ]]; then
+  HEAD=$(rpc_quantity "$NET_RPC" eth_blockNumber) || HEAD=0
+fi
+PREV=0
+if [[ -e "$STATE_FILE" ]]; then
+  IFS= read -r PREV < "$STATE_FILE" || PREV=""
+  [[ "$PREV" =~ ^(0|[1-9][0-9]{0,17})$ ]] || PREV=0
+fi
+if (( LOCAL > 0 )); then
+  write_state "$STATE_FILE" "$LOCAL" || { alert "cannot record local block height"; exit 3; }
+fi
 
 # guard (point 2): local RPC unreachable / statesync in progress → never restart on a blind 0.
 # During statesync the RPC is intentionally down until sync completes, so we
@@ -217,42 +216,44 @@ PREV=$(cat "$STATE_FILE" 2>/dev/null || echo 0)
 # STATESYNC_STALL_MIN → ALERT (peer statesync that can't complete needs a Hard
 # Reset, which we never auto-perform). A genuine RPC-down-without-statesync also
 # escalates to an alert.
-if [ "$LOCAL" -eq 0 ]; then
-  SYNCING=$(otel_gauge 'monad_statesync_syncing'); SYNCING="${SYNCING%%.*}"
-  if [ "${SYNCING:-0}" = "1" ]; then
-    # Legitimately recovering — BUT verify statesync is actually advancing.
-    # If the synced height stays frozen while syncing=1, peer statesync is
-    # stuck (no peer serving state at our target) and only a Hard Reset fixes
-    # it. Track height+timestamp across runs; alert once frozen too long.
-    SS_H=$(otel_gauge 'monad_execution_ledger_block_num'); SS_H="${SS_H%%.*}"
-    SS_FILE="$STATE_DIR/statesync_progress"
-    NOW=$(date +%s)
-    read -r PREV_H PREV_T < "$SS_FILE" 2>/dev/null || { PREV_H=""; PREV_T=""; }
-    if [ -z "$PREV_H" ] || [ "${SS_H:-0}" != "$PREV_H" ]; then
-      echo "${SS_H:-0} $NOW" > "$SS_FILE"   # advancing (or first sample) → reset stall timer
-      log "statesync_syncing=1, height=${SS_H:-?} advancing → recovering. No action."
-      exit 0
-    fi
-    FROZEN_S=$(( NOW - ${PREV_T:-$NOW} ))
-    if [ "$FROZEN_S" -ge "$(( STATESYNC_STALL_MIN * 60 ))" ]; then
-      alert "statesync STALLED — syncing=1 but height frozen at ${SS_H:-?} for ${FROZEN_S}s (>= ${STATESYNC_STALL_MIN}m). Peer statesync not completing — needs Hard Reset / snapshot restore. NOT auto-performing destructive recovery."
-      exit 2
-    fi
-    log "statesync_syncing=1, height ${SS_H:-?} frozen ${FROZEN_S}s (alert at ${STATESYNC_STALL_MIN}m). No action yet."
+SYNCING=$(otel_gauge 'monad_statesync_syncing'); SYNCING="${SYNCING%%.*}"
+if [ "${SYNCING:-0}" = "1" ]; then
+  # Legitimately recovering — BUT verify statesync is actually advancing.
+  # If the synced height stays frozen while syncing=1, peer statesync is
+  # stuck (no peer serving state at our target) and only a Hard Reset fixes
+  # it. Track height+timestamp across runs; alert once frozen too long.
+  SS_H=$(otel_gauge 'monad_execution_ledger_block_num'); SS_H="${SS_H%%.*}"
+  SS_FILE="$STATE_DIR/statesync_progress"
+  NOW=$(date +%s)
+  [[ -s "$SS_FILE" ]] && read -r PREV_H PREV_T < "$SS_FILE" && [[ "$PREV_T" =~ ^[1-9][0-9]{0,17}$ ]] || { PREV_H=""; PREV_T=""; }
+  if [ -z "$PREV_H" ] || [ "${SS_H:-0}" != "$PREV_H" ]; then
+    write_state "$SS_FILE" "${SS_H:-0} $NOW" || exit 3   # advancing (or first sample) → reset stall timer
+    log "statesync_syncing=1, height=${SS_H:-?} advancing → recovering. No action."
     exit 0
   fi
+  FROZEN_S=$(( NOW - ${PREV_T:-$NOW} ))
+  if [ "$FROZEN_S" -ge "$(( STATESYNC_STALL_MIN * 60 ))" ]; then
+    alert "statesync STALLED — syncing=1 but height frozen at ${SS_H:-?} for ${FROZEN_S}s (>= ${STATESYNC_STALL_MIN}m). Peer statesync not completing — needs Hard Reset / snapshot restore. NOT auto-performing destructive recovery."
+    exit 2
+  fi
+  log "statesync_syncing=1, height ${SS_H:-?} frozen ${FROZEN_S}s (alert at ${STATESYNC_STALL_MIN}m). No action yet."
+  exit 0
+fi
+
+if [ "$LOCAL" -eq 0 ]; then
   rm -f "$STATE_DIR/statesync_progress" 2>/dev/null   # not syncing → clear stall tracker
   alert "local RPC unreachable or returning 0 (services down?). Not auto-restarting on a blind 0 — check manually."
   exit 2
 fi
 
+rm -f -- "$STATE_DIR/statesync_progress" || exit 3
 GAP=0; [ "$HEAD" -gt 0 ] && GAP=$(( HEAD - LOCAL ))
 ADVANCED=$(( LOCAL - PREV ))
 # FROZEN catches slow-crawl, not just a hard stop (point 3). Needs a prior sample.
 FROZEN=0; [ "$PREV" -gt 0 ] && [ "$ADVANCED" -lt "$MIN_ADVANCE" ] && FROZEN=1
 
 # ---- corroborating-only session count (point 1 + 2: local, transport, never a trigger) ----
-SESS_RAW=$(otel_transport_sessions); SESS="${SESS_RAW%%.*}"
+SESS_RAW=$(otel_gauge monad_wireauth_udp_state_transport_sessions); SESS="${SESS_RAW%%.*}"
 if [ -n "${SESS:-}" ]; then
   SESS_CTX="transport_sessions=$SESS"; [ "$SESS" -lt "$SESS_TARGET" ] && SESS_CTX="$SESS_CTX(<$SESS_TARGET target!)"
 else
@@ -283,13 +284,22 @@ if [ "$GATE_BLOCK_RESTART" = "1" ]; then
   exit 2
 fi
 
+# The network may itself be halted. A same-chain reference ahead of the
+# local node distinguishes a local stall from an unavailable or idle network.
+if (( HEAD <= LOCAL )); then
+  alert "local progress is slow but no same-chain reference is ahead; automatic restart deferred."
+  exit 2
+fi
+
 # ---- cooldown: restarted recently and STILL stuck → escalate, don't loop ----
 NOW=$(date +%s)
-LAST=$(cat "$COOLDOWN_FILE" 2>/dev/null || echo 0)
-# A truncated/empty cooldown file (write interrupted, disk full) used to make `$(( NOW - LAST ))`
-# an arithmetic error → empty substitution → the `-lt` test became a one-argument test that
-# succeeded → cooldown BYPASSED and the node restarted every 5 minutes.
-[[ "$LAST" =~ ^[0-9]+$ ]] || LAST=0
+LAST=0
+if [[ -e "$COOLDOWN_FILE" ]]; then
+  if ! IFS= read -r LAST < "$COOLDOWN_FILE" || [[ ! "$LAST" =~ ^(0|[1-9][0-9]{0,17})$ ]]; then
+    alert "invalid cooldown timestamp in $COOLDOWN_FILE; inspect before restarting"
+    exit 3
+  fi
+fi
 if [ $(( NOW - LAST )) -lt "$RESTART_COOLDOWN" ]; then
   alert "still stuck $(( NOW - LAST ))s after a restart (gap=$GAP $SESS_CTX). Restart didn't recover — likely needs Hard Reset / snapshot restore. NOT auto-performing destructive recovery."
   exit 2
@@ -297,7 +307,7 @@ fi
 
 # ---- recovery: restart services ----
 log "ACTION: restarting services: $SERVICES"
-echo "$NOW" > "$COOLDOWN_FILE"
+write_state "$COOLDOWN_FILE" "$NOW" || { alert "cannot persist restart cooldown"; exit 3; }
 # Restart unit-by-unit and skip units that do not exist on this host. A single missing unit
 # (e.g. a full-node without monad-rpc.service, or a build naming it differently) used to make
 # `systemctl restart $SERVICES` return non-zero even though the units that DO exist restarted

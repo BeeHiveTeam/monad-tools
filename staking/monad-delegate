@@ -12,7 +12,7 @@
 # the network must all be given explicitly. A public tool that ships someone's validator
 # id as a default is one forgotten flag away from sending a stranger's stake to them.
 set -uo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 
 usage() {
   cat <<USAGE
@@ -48,7 +48,12 @@ a host you control, and prefer a key that holds only what you intend to delegate
 USAGE
 }
 
-[ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ] && { usage; exit 0; }
+case "$#:${1:-}" in
+  0:) MODE=dry ;;
+  1:--confirm) MODE=go ;;
+  1:-h|1:--help) usage; exit 0 ;;
+  *) usage >&2; exit 64 ;;
+esac
 
 : "${AMOUNT:?AMOUNT is required — see --help}"
 
@@ -61,67 +66,100 @@ NODE_METRICS="${NODE_METRICS:-http://127.0.0.1:9143/metrics}"
 NODE_RPC="${NODE_RPC:-http://127.0.0.1:8080}"
 PUBKEY_FILE="${PUBKEY_FILE:-/home/monad/pubkey-secp-bls}"
 
-if [ -z "${NETWORK:-}" ] && curl -sf -m 5 "$NODE_METRICS" >/dev/null 2>&1; then
-  DETECTED_NET=$(curl -s -m 5 "$NODE_METRICS" | grep -m1 -oE 'network="[^"]*"' | cut -d'"' -f2)
-  [ -n "$DETECTED_NET" ] && { NETWORK="$DETECTED_NET"; echo "detected network from node: $NETWORK"; }
+if [[ -z "${NETWORK:-}" ]]; then
+  metrics=$(curl -fsS -m 5 "$NODE_METRICS" 2>/dev/null) || metrics=""
+  detected=$(grep -oE 'network="(testnet|mainnet)"' <<< "$metrics" | sort -u | cut -d'"' -f2)
+  case "$detected" in
+    testnet|mainnet) NETWORK=$detected; echo "detected network from node: $NETWORK" ;;
+  esac
 fi
-NETWORK="${NETWORK:-testnet}"
+[[ -n "${NETWORK:-}" ]] || { echo "cannot detect network; set NETWORK=testnet or mainnet" >&2; exit 1; }
 case "$NETWORK" in
-  testnet) DEFAULT_RPC="https://testnet-rpc.monad.xyz" ;;
-  mainnet) DEFAULT_RPC="https://rpc.monad.xyz" ;;
+  testnet) EXPECTED_CHAIN=10143; DEFAULT_RPC="https://testnet-rpc.monad.xyz" ;;
+  mainnet) EXPECTED_CHAIN=143; DEFAULT_RPC="https://rpc.monad.xyz" ;;
   *) echo "NETWORK must be testnet or mainnet, got '$NETWORK'"; exit 1 ;;
 esac
 RPC="${RPC:-$DEFAULT_RPC}"
 
+check_chain() {
+  python3 - "$1" "$EXPECTED_CHAIN" <<'PYCHAIN'
+import json, sys, urllib.request
+url, expected = sys.argv[1:]
+request = urllib.request.Request(url, json.dumps(dict(jsonrpc="2.0", id=1,
+                                 method="eth_chainId", params=[])).encode(),
+                                 {"Content-Type":"application/json"})
+try:
+    with urllib.request.urlopen(request, timeout=10) as response:
+        actual = int(json.load(response)["result"], 16)
+except (ValueError, KeyError, TypeError, OSError):
+    sys.exit("RPC chain identity unavailable")
+if actual != int(expected):
+    sys.exit(f"unexpected chain ID {actual}, expected {expected}")
+PYCHAIN
+}
+check_chain "$RPC" || exit 1
+
 # Identify this node's validator by its own secp key. The precompile returns the key for
 # each id, so a scan finds ours without asking the operator to type an id they might get
 # wrong — and delegating to the wrong validator is not recoverable.
-if { [ -z "${VAL_ID:-}" ] || [ -z "${FROM:-}" ]; } && [ -r "$PUBKEY_FILE" ]; then
+if [ -r "$PUBKEY_FILE" ]; then
   MY_SECP=$(grep -oE 'Secp public key: [0-9a-fA-F]+' "$PUBKEY_FILE" 2>/dev/null | awk '{print $NF}')
-  if [ -n "$MY_SECP" ]; then
-    echo "identifying this node's validator from $PUBKEY_FILE ..."
-    DETECTED=$(MY_SECP="$MY_SECP" NODE_RPC="$NODE_RPC" MAX_ID="${MAX_ID:-400}" python3 - <<'PY'
-import json,os,sys,urllib.request
-rpc=os.environ["NODE_RPC"]; want=os.environ["MY_SECP"].lower()
-C="0x0000000000000000000000000000000000001000"
-def call(d):
-    req={"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":C,"data":d},"latest"]}
-    r=urllib.request.Request(rpc,json.dumps(req).encode(),{"Content-Type":"application/json"})
-    return json.load(urllib.request.urlopen(r,timeout=10)).get("result")
-def fields(res):
-    raw=res[2:]
-    off=int(raw[10*64:11*64],16)*2
-    ln=int(raw[off:off+64],16)*2
-    return raw[off+64:off+64+ln].lower(), "0x"+raw[24:64]
+  if [[ ! "$MY_SECP" =~ ^[[:xdigit:]]+$ ]]; then echo "invalid node public key file" >&2; exit 1; fi
+  check_chain "$NODE_RPC" || exit 1
+  echo "identifying this node's validator from $PUBKEY_FILE ..."
+  DETECTED=$(python3 - "$MY_SECP" "$NODE_RPC" "${VAL_ID:-}" "${MAX_ID:-400}" <<'PYLOOKUP'
+import json
+import sys
+import urllib.request
+
+public_key, rpc, selected, max_id = sys.argv[1:]
+contract = "0x0000000000000000000000000000000000001000"
+
+
+def lookup(validator):
+    data = "0x2b6d639a" + format(validator, "064x")
+    body = dict(jsonrpc="2.0", id=1, method="eth_call", params=[{"to": contract, "data": data}, "latest"])
+    request = urllib.request.Request(rpc, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        value = json.load(response)
+    if "error" in value or "result" not in value:
+        raise ValueError("validator lookup RPC error")
+    raw = bytes.fromhex(value["result"].removeprefix("0x"))
+    if not raw:
+        return None
+    # getValidator(uint64) returns twelve ABI head words. Word 10 points
+    # to the length and bytes of the consensus SECP public key.
+    if len(raw) < 12 * 32 or any(raw[:12]):
+        raise ValueError("incomplete validator record")
+    offset = int.from_bytes(raw[10 * 32:11 * 32], "big")
+    if offset < 12 * 32 or offset % 32 or offset + 32 > len(raw):
+        raise ValueError("invalid SECP key offset")
+    size = int.from_bytes(raw[offset:offset + 32], "big")
+    start = offset + 32
+    if start + size > len(raw):
+        raise ValueError("incomplete SECP key")
+    return raw[start:start + size].hex(), "0x" + raw[12:32].hex()
+
+
 try:
-    for vid in range(1,int(os.environ["MAX_ID"])+1):
-        r=call("0x2b6d639a"+f"{vid:064x}")
-        if not r or len(r)<=2: continue
-        try:
-            secp,auth=fields(r)
-        except Exception:
-            continue
-        if secp==want:
-            print(f"{vid} {auth}"); sys.exit(0)
-except Exception as e:
-    print("", file=sys.stderr)
-PY
-) || true
-    if [ -n "$DETECTED" ]; then
-      DET_ID="${DETECTED%% *}"; DET_FROM="${DETECTED##* }"
-      if [ -z "${VAL_ID:-}" ]; then VAL_ID="$DET_ID"; echo "  validator id : #$VAL_ID (from chain)"; fi
-      if [ -z "${FROM:-}" ]; then FROM="$DET_FROM"; echo "  auth address : $FROM (from chain)"; fi
-      # If the operator named an id AND the node identifies a different one, stop: one of
-      # the two is wrong and guessing which would move money to the wrong place.
-      if [ "$VAL_ID" != "$DET_ID" ]; then
-        echo "refusing: you asked for validator #$VAL_ID but this node is validator #$DET_ID"
-        echo "          set MAX_ID higher, or run with the id you really mean on another host"
-        exit 1
-      fi
-    else
-      echo "  could not identify this node on chain (not registered yet, or id above MAX_ID)"
-    fi
-  fi
+    last = int(selected or max_id)
+    if not 0 < last < 2**64:
+        raise ValueError("validator ID or MAX_ID is outside uint64")
+    candidates = [last] if selected else range(1, last + 1)
+    for validator in candidates:
+        record = lookup(validator)
+        if record and record[0] == public_key.lower():
+            print(validator, record[1])
+            break
+    else:
+        sys.exit("no matching registered node key; verify VAL_ID or increase MAX_ID")
+except (ValueError, TypeError, AttributeError, OSError):
+    sys.exit("could not verify the node key against the staking precompile")
+PYLOOKUP
+) || exit 1
+  read -r VAL_ID detected_from <<< "$DETECTED"
+  : "${FROM:=$detected_from}"
+  echo "  validator id : #$VAL_ID (verified on chain)"
 fi
 
 : "${VAL_ID:?VAL_ID could not be detected and was not given — see --help}"
@@ -134,36 +172,38 @@ GAS_RESERVE_MON="${GAS_RESERVE_MON:-2}"
 
 [[ "$VAL_ID" =~ ^[0-9]+$ ]] || { echo "VAL_ID must be a number, got '$VAL_ID'"; exit 1; }
 [[ "$FROM" =~ ^0x[a-fA-F0-9]{40}$ ]] || { echo "FROM must be a 0x address, got '$FROM'"; exit 1; }
-[[ "$AMOUNT" =~ ^[0-9]+$ ]] || { echo "AMOUNT must be whole MON, got '$AMOUNT'"; exit 1; }
+[[ "$AMOUNT" =~ ^[1-9][0-9]*$ ]] || { echo "AMOUNT must be whole MON, got '$AMOUNT'"; exit 1; }
 
-MODE="dry"; [ "${1:-}" = "--confirm" ] && MODE="go"
+[[ "$GAS_RESERVE_MON" =~ ^[0-9]+([.][0-9]{1,18})?$ ]] || { echo "invalid gas reserve" >&2; exit 1; }
+[[ -x ./.venv/bin/python && -f staking-cli/main.py && -r config.toml ]] || { echo "run from a configured staking-sdk-cli checkout" >&2; exit 1; }
 
 echo "════════════════════════════════════════════════════════"
 [ "$MODE" = "dry" ] && echo "  MODE: dry run — nothing will be broadcast" \
                     || echo "  MODE: LIVE — a transaction will be sent once the checks pass"
-echo "  network      : $NETWORK ($RPC)"
+echo "  network      : $NETWORK (chain ID $EXPECTED_CHAIN)"
 echo "  validator    : #$VAL_ID"
 echo "  amount       : $AMOUNT MON"
 echo "  from         : $FROM"
 echo "  gas reserve  : $GAS_RESERVE_MON MON"
 echo "════════════════════════════════════════════════════════"; echo
 
-read -rsp "Private key for $FROM: " FUND; echo; echo
-FUND="${FUND#0x}"
-[ ${#FUND} -ne 64 ] && { echo "expected 64 hex characters, got ${#FUND}"; exit 1; }
-trap 'unset FUND FUNDED_ADDRESS_PRIVATE_KEY' EXIT
-
-# 1. Does the key belong to the address? The CLI will happily sign with the wrong one.
-GOT=$(FUND="$FUND" ./.venv/bin/python -c "
+if [[ "$MODE" == go ]]; then
+  read -rsp "Private key for $FROM: " FUND || exit 1
+  echo
+  FUND="${FUND#0x}"
+  [[ "$FUND" =~ ^[[:xdigit:]]{64}$ ]] || { echo "expected a 32-byte hexadecimal key"; exit 1; }
+  trap 'unset FUND' EXIT
+  GOT=$(FUND="$FUND" ./.venv/bin/python -c "
 import os
 from eth_account import Account
 print(Account.from_key(bytes.fromhex(os.environ['FUND'])).address)
 " 2>/dev/null)
-if [ "${GOT,,}" != "${FROM,,}" ]; then
-  echo "key belongs to ${GOT:-<could not derive>}, not $FROM"
-  exit 1
+  if [ "${GOT,,}" != "${FROM,,}" ]; then
+    echo "key belongs to ${GOT:-<could not derive>}, not $FROM"
+    exit 1
+  fi
+  echo "ok  key matches $FROM"
 fi
-echo "ok  key matches $FROM"
 
 # 2. Balance, including gas. Delegating the whole balance leaves nothing to pay with.
 BAL=$(./.venv/bin/python - "$FROM" "$RPC" <<'PY'
@@ -171,17 +211,28 @@ import json,sys,urllib.request
 a,rpc=sys.argv[1],sys.argv[2]
 req={"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":[a,"latest"]}
 r=urllib.request.Request(rpc,data=json.dumps(req).encode(),headers={'Content-Type':'application/json'})
-print(int(json.load(urllib.request.urlopen(r,timeout=20))["result"],16)/10**18)
+print(int(json.load(urllib.request.urlopen(r,timeout=20))["result"],16))
 PY
-) || { echo "could not read balance from $RPC"; exit 1; }
-NEED=$(python3 -c "print($AMOUNT + $GAS_RESERVE_MON)")
-echo "    balance $BAL MON, need at least $NEED MON"
-python3 -c "import sys; sys.exit(0 if float('$BAL') >= float('$NEED') else 1)" \
-  || { echo "insufficient balance: the delegation would consume the gas budget"; exit 1; }
+) || { echo "could not read balance from the selected RPC"; exit 1; }
+python3 - "$BAL" "$AMOUNT" "$GAS_RESERVE_MON" <<'PYBAL' || exit 1
+import sys
+balance, amount, reserve = sys.argv[1:]
+whole, _, frac = reserve.partition(".")
+needed = (int(amount) + int(whole)) * 10**18 + int(frac.ljust(18, "0"))
+if int(balance) < needed:
+    sys.exit("insufficient balance for delegation plus gas reserve")
+PYBAL
 echo "ok  balance covers amount plus gas"
 
-# 3. Calldata: delegate(uint256). Decode it back rather than trusting the format string.
-CD="0x84994fec$(printf '%064x' "$VAL_ID")"
+# 3. Calldata: delegate(uint64). Decode it back rather than trusting the format string.
+CD=$(python3 - "$VAL_ID" <<'PYID'
+import sys
+vid = int(sys.argv[1])
+if not 0 < vid < 2**64:
+    sys.exit("validator id must be a positive uint64")
+print("0x84994fec" + format(vid, "064x"))
+PYID
+) || exit 1
 DEC=$(python3 -c "
 cd='$CD'
 assert cd[:10]=='0x84994fec', 'selector is not delegate'
@@ -208,19 +259,37 @@ print(("REVERT|%s"%res['error'].get('message')) if 'error' in res else ("OK|%s"%
 PY
 )
 echo "    ${SIM/|/: }"
-case "$SIM" in OK*) echo "ok  the precompile accepts this call" ;;
+case "$SIM" in "OK|0x$(printf '%064d' 1)") echo "ok  the precompile accepts this call" ;;
   *) echo "simulation failed — nothing will be sent"; exit 1 ;; esac
 
 echo
 if [ "$MODE" = "dry" ]; then
-  echo "dry run complete: address, balance, calldata and simulation all pass."
+  echo "dry run complete: balance, calldata and simulation all pass."
   echo "To delegate for real:  VAL_ID=$VAL_ID FROM=$FROM AMOUNT=$AMOUNT NETWORK=$NETWORK $0 --confirm"
   exit 0
 fi
-export FUNDED_ADDRESS_PRIVATE_KEY="$FUND"
+# Pin every signing input to the network, sender and precompile used by the simulation.
+# The SDK reads these from its TOML, irrespective of RPC/NETWORK shell variables.
+TMP_SEND=$(mktemp -d) || exit 1
+trap 'rm -rf -- "$TMP_SEND"; unset FUND' EXIT
+./.venv/bin/python - "$RPC" "$EXPECTED_CHAIN" "$CONTRACT" "$TMP_SEND/config.toml" <<'PYCONFIG' || exit 1
+import sys, toml
+rpc, chain, precompile, path = sys.argv[1:]
+base = toml.load("config.toml")
+with open(path, "x") as f:
+    toml.dump(dict(rpc_url=rpc, chain_id=int(chain), contract_address=precompile,
+                   colors=base["colors"], log_level="INFO", staking={"type":"local"}), f)
+PYCONFIG
 echo "sending..."
-LOG=$(mktemp); trap 'rm -f "$LOG"; unset FUND FUNDED_ADDRESS_PRIVATE_KEY' EXIT
-echo y | COLUMNS=4000 ./.venv/bin/python staking-cli/main.py delegate \
-  --validator-id "$VAL_ID" --amount "$AMOUNT" --config-path config.toml > "$LOG" 2>&1
-grep -iE 'Tx status|Tx hash|Delegate|error|revert' "$LOG" | head -10
-grep -q 'Tx status: 1' "$LOG" && echo "success" || { echo "check the output:"; tail -25 "$LOG"; }
+LOG="$TMP_SEND/receipt.log"
+if ! STAKING_TYPE=local FUNDED_ADDRESS_PRIVATE_KEY="$FUND" COLUMNS=4000 ./.venv/bin/python staking-cli/main.py delegate \
+  --validator-id "$VAL_ID" --amount "$AMOUNT" --config-path "$TMP_SEND/config.toml" <<< y > "$LOG" 2>&1; then
+  echo "staking CLI failed; check the transaction before retrying" >&2
+  exit 1
+fi
+grep -iE 'Tx status|Tx hash' "$LOG" | head -10
+if ! grep -Eq 'Tx status: 1([[:space:]]|$)' "$LOG"; then
+  echo "no successful receipt; check the transaction before retrying" >&2
+  exit 1
+fi
+echo success

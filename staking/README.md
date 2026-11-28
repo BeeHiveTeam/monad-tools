@@ -34,15 +34,14 @@ address come from the staking precompile, matched against the secp key on disk. 
 deliberate: a tool that ships a validator id as a default is one forgotten variable away
 from sending a stranger's stake somewhere they did not choose.
 
-If you pass `VAL_ID` and it disagrees with what the node reports, the script stops rather
-than picking one. Off the node, pass `VAL_ID` and `FROM` yourself — nothing is guessed.
+With a node key file, an explicit `VAL_ID` needs one registry lookup. An unreadable record or a public-key mismatch stops the operation. Off the node, pass `VAL_ID` and `FROM` yourself — nothing is guessed.
 
 Both networks are supported; `NETWORK=mainnet` switches the endpoint, and the precompile
 address is the same on both.
 
 ## Key handling
 
-The key is read with a hidden prompt, never taken as an argument, and unset on exit.
+Dry runs use the public sender address. A live submission prompts for the key with hidden input and verifies the derived address. The SDK receives the same RPC, chain ID and precompile used for simulation. A missing or failed receipt exits with an error; check the transaction before trying again.
 
 During the send it is exported as `FUNDED_ADDRESS_PRIVATE_KEY`, because that is the only
 input the staking CLI accepts. While the CLI runs, the key is in that process's
