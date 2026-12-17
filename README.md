@@ -1,118 +1,105 @@
-# monad-tools
+# Monad Tools
 
-Operator tools for Monad full nodes and validators, maintained by [BeeHive](https://bee-hive.work).
+[![CI](https://github.com/BeeHiveTeam/monad-tools/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/BeeHiveTeam/monad-tools/actions/workflows/ci.yml)
+**Ubuntu 24.04** · **Mainnet & Testnet** · [MIT](LICENSE)
 
-| Operator task | Command and guide |
-|---|---|
-| Check hardware, node health and the installed version | [monad-doctor](doctor/) supports terminal and JSON output. |
-| Install or restore a node | [monad-validator-setup](validator-setup/) selects the network package and checks the existing TrieDB before restoration. |
-| Monitor a stalled full node | [monad-watchdog](watchdog/) checks the node role, sync state and a same-chain reference before recovery. |
-| Delegate MON | [monad-delegate](staking/) checks the validator, balance and simulated call. A dry run is the default. |
+Tools for running Monad validators and full nodes, maintained by [BeeHive](https://bee-hive.work). Check a host before installation, compare package versions, investigate missed votes and decide whether a stalled node needs intervention.
 
-Run the fixture suites from the repository root with `python3 -B tests/test_node_tools.py` and `python3 -B validator-setup/test_setup.py`.
-For Prometheus metrics, alerts and dashboards, see [monad-grafana](https://github.com/BeeHiveTeam/monad-grafana).
+[Quick start](#quick-start) · [Commands](#commands) · [Troubleshooting](#troubleshooting) · [Upgrades](#upgrades) · [Testing](#testing)
 
----
+## Quick start
 
-## Quick start — new validator from zero
+Use a Linux host with Bash and Python 3.11 or later. Run commands from the repository root. Review the scripts before granting elevated privileges.
 
 ```bash
-# 1. Clone tools
 git clone https://github.com/BeeHiveTeam/monad-tools.git
 cd monad-tools
-
-# 2. Check the server is ready (30 seconds)
-sudo ./doctor/monad-doctor
-
-# 3. If READY (no FAIL): configure host end-to-end.
-#    Default = full-node template (per docs validator-installation flow).
-#    Snapshot restore is ON by default (--no-snapshot-restore to skip).
-#    VDP metrics: the Foundation scrapes :9143 (no push; --with-vdp-otel is off by default).
-sudo ./validator-setup/monad-validator-setup --network=testnet \
-  --triedb-partition=nvme1n1 --allow-triedb-wipe --start-services
-
-# 4. After node is fully synced AND you have ≥100k MON stake on the
-#    beneficiary address, PROMOTE to validator on the same machine:
-sudo ./validator-setup/monad-validator-setup --network=testnet --validator \
-  --beneficiary=0x<your_real_rewards_address> --node-name=<your_moniker> \
-  --generate-keys --keys-password=auto
-# The script detects the full→validator transition, backs up the existing
-# node.toml, swaps in the validator template, generates SECP+BLS keys, and
-# signs the Auth UDP name-record.
-
-# 5. Verify everything healthy (incl. sync gap, Auth UDP, VDP metrics scrape)
-sudo ./doctor/monad-doctor
-
-# 6. Install monitoring (separate repo, one command, optional --public for
-#    browser access). See https://github.com/BeeHiveTeam/monad-grafana
-curl -fsSL https://raw.githubusercontent.com/BeeHiveTeam/monad-grafana/main/install.sh \
-  | sudo bash -s -- --public
+./monad-tools --help
+./monad-tools doctor --quick
 ```
 
----
+Doctor checks the host, network and node configuration. The quick check skips disk benchmarking. Some checks need elevated privileges. A `SKIP` means the check could not establish a result. Keep diagnostic output private, as it can contain hostnames, public IPs and local paths.
 
-## Why we built this
+> [!TIP]
+> **Already running a node?** Start with `./monad-tools recovery --check`. It compares the local and reference heights and reports the state of BFT, execution and RPC. It leaves services running.
 
-Setting up a Monad validator means walking through 30+ steps from the official docs, copy-pasting configurations and hoping you didn't miss a sysctl tunable. Most operators eventually learn the hard way that:
+## Commands
 
-- `vm.swappiness=60` causes vote_delay spikes when your server has 100+ GB RAM.
-- The triedb device must be on `mq-deadline` AND **512-byte LBA** or random reads tank.
-- `systemd-timesyncd` drifts ~50ms and inflates p99 vote_delay metrics.
-- Default `unattended-upgrades` will randomly restart your node mid-epoch (now configurable: `Automatic-Reboot=false`).
-- Kernel `6.8.0-{56..59}` has a known hang bug — operators have lost weeks debugging it.
-- **SMT/HyperThreading must be disabled in BIOS** per docs — easy to miss.
-- The validator node **must be on bare metal** — Foundation rejects KVM/cloud per VDP eligibility.
+| Task | Start here | What to look for |
+| --- | --- | --- |
+| [Installer](validator-setup/) | `./monad-tools install --help` | Network, role, target drive and snapshot prerequisites |
+| [Doctor](doctor/) | `./monad-tools doctor --quick --json` | Hardware, OS, firewall and service checks |
+| [Upgrade](#upgrades) | `./monad-tools upgrade --check --network testnet` | Installed and recommended versions for both packages |
+| [VDP](#validator-registry) | `./monad-tools vdp --network testnet --validator 279` | Registry age, version, rotation and compliance |
+| [Network](#troubleshooting) | `./monad-tools network --minutes 15` | Established sessions, peer discovery, WireAuth and UDP errors |
+| [Performance](#troubleshooting) | `./monad-tools performance --minutes 15` | Vote and proposal activity, local timeouts and round counts |
+| [Security](#troubleshooting) | `./monad-tools security` | Configuration permissions, UFW and listener bindings |
+| [Recovery](watchdog/) | `./monad-tools recovery --check` | Service state and the distance from the chain tip |
 
-These tools encode the lessons learned running a real Monad validator into runnable scripts. They don't replace the docs — they enforce them, with fix commands included for every WARN.
+Replace the example network and validator ID with your own. The separate [staking utility](staking/) simulates a delegation by default. It is outside the node maintenance workflow.
 
-For issues that `monad-validator-setup` cannot fix automatically (BIOS access, destructive operations, reinstall-required cases), see [`docs/MANUAL_FIXES.md`](docs/MANUAL_FIXES.md).
+### First installation
 
----
-
-## Project status
-
-This is **opinionated, production-tested code** running on BeeHive's Monad testnet node: a registered validator, self-staked and awaiting delegation to enter the active set. PRs welcome, especially for:
-
-- Additional hardware checks (specific NVMe model warnings, RAID configurations)
-- Non-Ubuntu support (Debian, RHEL — currently Ubuntu-only)
-- Translations of error messages and docs
-
-If you're running the BeeHive Grafana stack on the same host, you may also want our [monad-grafana](https://github.com/BeeHiveTeam/monad-grafana) repo.
-
----
-
-## Verifying scripts before running them
-
-These tools take `sudo` — read them first. They're each one bash file, deliberately. Don't pipe random scripts from the internet through `sudo` without at least skimming the source:
+Read the [installation guide](validator-setup/) before selecting a device. This example previews a Testnet full node without restoring a snapshot.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/BeeHiveTeam/monad-tools/main/doctor/monad-doctor | less
+sudo ./monad-tools install --network=testnet --full-node --dry-run --no-snapshot-restore
 ```
 
-Or clone first, review the diff vs HEAD, then run locally.
+> [!WARNING]
+> Formatting a device or restoring a snapshot can destroy data. Verify the disk serial number, mounts and existing partitions. Keep a separate backup of keys and configuration, and confirm console access before changing the firewall. A dry run cannot verify readiness to sign or join the network.
+
+## Troubleshooting
+
+| Symptom | Check | Interpretation |
+| --- | --- | --- |
+| Many known peers but few connections | Compare `discovered_peers` with `live_sessions` | Discovery entries can outlive transport sessions. |
+| More local timeouts | Compare the current and previous windows in `performance` | Check for missing samples before interpreting a change. |
+| A node is behind | Run `recovery --check` twice | A rising local height can mean the node is catching up. |
+| A port is flagged | Review the bind address and effective firewall rules | A listening socket alone cannot establish external reachability. |
+
+<details>
+<summary><strong>Data sources and missing samples</strong></summary>
+
+Network and performance require a local RPC on port 8080, native BFT metrics on 9143 and Prometheus on 9090 with a single matching `monad-bft` series per counter. Use the [monitoring stack](https://github.com/BeeHiveTeam/monad-grafana) or an equivalent setup. RPC metrics use 9144.
+
+Both commands compare adjacent windows of 5, 15, 30, 60, 120, 360, 720 or 1440 minutes. Counter deltas use the first and last observed samples. A reset, duplicate series, missing boundary data or a gap over 45 seconds produces `null`. Gauges are instantaneous. Kernel UDP counters cover the whole host since boot.
+
+Created votes per 100 observed rounds describe local activity. Check finalized blocks and official participation data separately. A locally created proposal may never finalize.
+
+</details>
+
+### Validator registry
+
+The VDP command reads the public MonadInfra snapshot for the selected network. It checks chain identity, timestamps, validator ID and the commission threshold. Snapshots older than 20 minutes are rejected. Eligibility, delegation amounts and the Foundation's full scoring process require separate review.
+
+[Program](https://monad.xyz/validators/program) · [Mainnet data](https://bucket.monadinfra.com/validator-data/mainnet.json) · [Testnet data](https://bucket.monadinfra.com/validator-data/testnet.json)
+
+## Upgrades
+
+1. Check the signed release announcement for the target network. Compare the exact `monad` and `monad-services` versions with the output of `upgrade --check`.
+2. Read the [offline maintenance guide](docs/UPGRADES.md). Verify backups and recovery access before stopping services in a planned window.
+3. After maintenance, check both packages, chain identity, advancing blocks, peer sessions and monitoring.
+
+For a suspected stall, read the [watchdog guide](watchdog/). Automated recovery is limited to explicitly configured full nodes. Validators require manual intervention.
+
+## Testing
+
+```bash
+python3 -B validator-setup/test_setup.py
+python3 -B tests/test_node_tools.py
+python3 -B tests/test_ops.py
+```
+
+| Tested on Ubuntu 24.04 in a disposable VM | Scope |
+| --- | --- |
+| Fresh Testnet full-node installation | Package installation, virtual NVMe initialization, repeated setup and guest reboot |
+| Offline upgrade and rollback | Core 0.17.0 to 0.17.1 and RPC 0.1.0 to 0.1.1, then both restored before activation |
+| Both networks and roles | Template checks and dry runs |
+| Network and performance | Controlled RPC and monitoring responses, gaps and resets |
+
+The VM used a preflight override for package tests and kept consensus services stopped. Live signing, full synchronization, snapshot import and production throughput remain outside this test. See the [acceptance checklist](docs/ACCEPTANCE.md) before deploying.
 
 ---
 
-## Submitting validator info to Monad Foundation
-
-Once your validator is live and stable for ≥1 week, submit metadata to the [`monad-developers/validator-info`](https://github.com/monad-developers/validator-info) repo. This is the canonical channel for Foundation visibility (delegation program, network rewards, etc.).
-
-```yaml
-# in PR to validator-info/validators/<your-pubkey>.yaml
-moniker: BeeHive
-website: https://monad-tech.com
-description: Independent validator focused on operator tooling and network observability.
-contact:
-  email: ops@bee-hive.work
-  twitter: <handle>
-```
-
----
-
-## Authors
-
-- BeeHive team — [bee-hive.work](https://bee-hive.work) · operators of [monad-tech.com](https://monad-tech.com)
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+[Operator guides](docs/MANUAL_FIXES.md) · [Monitoring](https://github.com/BeeHiveTeam/monad-grafana) · [Network dashboard](https://monad-tech.com) · [BeeHive](https://bee-hive.work)

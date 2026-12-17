@@ -8,19 +8,19 @@
 #   Mandatory: preflight, deps, monad user/dirs, ulimits, IO scheduler,
 #              triedb udev SYMLINK, chrony, monad apt+pkg (which drops its
 #              own /etc/sysctl.d/90-monad-network-buffer.conf for rmem_max
-#              etc), otelcol install+enable, UFW, iptables UDP filter,
+#              etc), UFW, iptables UDP filter,
 #              post-install report.
 #   Note: we no longer write a /etc/sysctl.d/99-monad-validator.conf —
 #         the monad pkg owns network-buffer tuning. Legacy file from
 #         older installs is cleaned up at start.
 #   Optional (prompts or --flags):
 #              triedb partitioning (--triedb-partition=DEV; prompts otherwise — DESTRUCTIVE)
-#              triedb format (AUTO when /dev/triedb exists & monad-mpt unrun)
+#              triedb format (only on a newly created partition)
 #              node.toml customize (--beneficiary=, --node-name=; prompts for beneficiary)
 #              key generation (--generate-keys, --keys-password=auto|prompt; prompts otherwise)
 #              name-record signing (AUTO when keys exist & sig is placeholder)
 #              monad-grafana monitoring (--with-monitoring)
-#              VDP OTel push (--with-vdp-otel)
+#              native Prometheus metrics (9143/9144)
 #              start services (--start-services; prompts otherwise — FINAL go-live)
 #
 # Safety properties:
@@ -37,19 +37,18 @@
 #   sudo ./monad-validator-setup --dry-run             # show what would change
 #   sudo ./monad-validator-setup --triedb-dev=nvme1n1  # pin IO-scheduler target
 #   sudo ./monad-validator-setup --triedb-partition=nvme1n1   # DESTRUCTIVE: partition this disk for triedb
-#   sudo ./monad-validator-setup --triedb-format       # (kept for back-compat — triedb format now AUTO-runs)
+#   sudo ./monad-validator-setup --triedb-format       # (compatibility only, never formats existing partitions)
 #   sudo ./monad-validator-setup --beneficiary=0x... --node-name=BeeHive-1   # write into node.toml
 #   sudo ./monad-validator-setup --generate-keys --keys-password=auto        # auto-gen + show password
 #   sudo ./monad-validator-setup --generate-keys --keys-password=prompt      # prompt for password
 #   sudo ./monad-validator-setup --sign-name-record    # (kept for back-compat — name-record sign now AUTO-runs)
 #   sudo ./monad-validator-setup --start-services      # systemctl enable+start monad-* (FINAL, opt-in)
 #   sudo ./monad-validator-setup --with-monitoring     # also install monad-grafana
-#   sudo ./monad-validator-setup --with-vdp-otel       # run MF VDP OTel push setup (testnet first!)
 #   sudo ./monad-validator-setup --skip-preflight      # skip monad-doctor
 #   sudo ./monad-validator-setup --uninstall           # remove (best-effort)
 #
 # Full end-to-end automated install (zero-prompt CI):
-#   sudo MONAD_PKG_VERSION=0.14.3 ./monad-validator-setup --non-interactive \
+#   sudo MONAD_PKG_VERSION=0.17.1 MONAD_SERVICES_VERSION=0.1.1 ./monad-validator-setup --non-interactive \
 #     --network=testnet --triedb-partition=nvme1n1 --triedb-format \
 #     --beneficiary=0x... --node-name=BeeHive-1 \
 #     --generate-keys --keys-password=auto \
@@ -62,11 +61,9 @@ NON_INTERACTIVE=0
 DRY_RUN=0
 SKIP_PREFLIGHT=0
 WITH_MONITORING=0
-WITH_VDP_OTEL=0
-WITH_VDP_OTEL_EXPLICIT=0     # 1 if operator passed --with-vdp-otel OR --no-vdp-otel explicitly
+NEW_TRIEDB_UUID=""
 TRIEDB_DEV=""
 TRIEDB_PARTITION_DEV=""     # if set, step_triedb_partition uses this disk non-interactively
-WITH_TRIEDB_FORMAT=0        # if 1, systemctl start monad-mpt (one-shot triedb format)
 WITH_SNAPSHOT_RESTORE=1     # default ON per docs full-node-installation step 15; use --no-snapshot-restore to skip
 WITH_SNAPSHOT_RESTORE_EXPLICIT=0   # set if --snapshot-restore or --no-snapshot-restore was passed
 ALLOW_NVME_REFORMAT=0       # if 1, --non-interactive may invoke nvme format --lbaf=0
@@ -125,14 +122,6 @@ MF_BUCKET="${MF_BUCKET:-https://bucket.monadinfra.com}"
 # behavior that wrote rmem_max=16MB and silently downgraded the monad pkg.
 ULIMIT_NOFILE=1048576
 
-# OpenTelemetry collector .deb from upstream (per Monad docs — they pin
-# this version + sha256 in full-node-installation page). The Monad apt
-# package does NOT include otelcol; it must be installed separately.
-# Verified 2026-05-15.
-OTEL_VERSION="${OTEL_VERSION:-0.139.0}"
-OTEL_CHECKSUM="${OTEL_CHECKSUM:-1a1576dde7d51fa7094f4963ceaff37c91ac7b9c9593ba735a3a328ec6f8acd9}"
-OTEL_DEB_URL="${OTEL_DEB_URL:-https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v${OTEL_VERSION}/otelcol_${OTEL_VERSION}_linux_amd64.deb}"
-
 # Official Monad apt repo (Category Labs).
 # Source: https://docs.monad.xyz/node-ops/full-node-installation
 MONAD_APT_REPO="${MONAD_APT_REPO:-https://pkg.category.xyz/}"
@@ -184,11 +173,11 @@ while [[ $# -gt 0 ]]; do
     --dry-run)         DRY_RUN=1 ;;
     --skip-preflight)  SKIP_PREFLIGHT=1 ;;
     --with-monitoring) WITH_MONITORING=1 ;;
-    --with-vdp-otel)   WITH_VDP_OTEL=1; WITH_VDP_OTEL_EXPLICIT=1 ;;
-    --no-vdp-otel)     WITH_VDP_OTEL=0; WITH_VDP_OTEL_EXPLICIT=1 ;;
+    --with-vdp-otel) echo "MF-18 retired OTel push. Use native metrics on 9143/9144." >&2; exit 2 ;;
+    --no-vdp-otel) : ;;  # backwards compatibility
     --triedb-dev=*)    TRIEDB_DEV="${1#*=}" ;;
     --triedb-partition=*) TRIEDB_PARTITION_DEV="${1#*=}" ;;
-    --triedb-format)   WITH_TRIEDB_FORMAT=1 ;;
+    --triedb-format)   : ;;
     --beneficiary=*)   BENEFICIARY="${1#*=}" ;;
     --node-name=*)
       NODE_NAME="${1#*=}"
@@ -290,14 +279,10 @@ FLAGS (all optional)
   --generate-keys                   monad-keystore create SECP + BLS keys.
   --keys-password=auto|prompt       auto = generate + show; prompt = type twice.
   --sign-name-record                (no-op flag — Auth UDP sig auto-generated)
-  --triedb-format                   (no-op flag — monad-mpt format auto-runs)
+  --triedb-format                   (compatibility only, never formats existing partitions)
   --snapshot-restore                Force docs hard-reset snapshot (DEFAULT ON).
   --no-snapshot-restore             Skip snapshot restore (sync from genesis instead).
   --with-monitoring                 Install BeeHive monad-grafana stack.
-  --with-vdp-otel                   Run MF's old OTel push setup. Off by default: the
-                                    Foundation's push endpoint is off since 26.10.2026,
-                                    it scrapes :9143 instead.
-  --no-vdp-otel                     Do not run the push setup (the default).
   --start-services                  systemctl enable+start monad-* at end.
   --skip-preflight                  Skip monad-doctor pre-check.
   --non-interactive                 No prompts; missing flags use safe defaults.
@@ -310,6 +295,7 @@ FLAGS (all optional)
   -h, --help                        This message.
 
 ENVIRONMENT OVERRIDES
+  MONAD_SERVICES_VERSION=X.Y.Z      Pin RPC alongside an explicit monad version.
   MONAD_PKG_VERSION=X.Y.Z           Pin exact monad version (otherwise read from the network manifest).
   MF_BUCKET=URL                     Monad Foundation config bucket
                                     (default: https://bucket.monadinfra.com).
@@ -445,7 +431,6 @@ detect_ssh_ports() {
   local unique
   unique=$(tr ' ' '\n' <<<"$ports" | awk 'NF && /^[0-9]+$/' | sort -u | tr '\n' ' ')
   unique="${unique% }"
-  [[ -z "$unique" ]] && unique="22"
   echo "$unique"
 }
 
@@ -491,12 +476,7 @@ resolve_pkg_version() {
     info "Monad version: ${C_BOLD}auto${C_RESET} — will resolve the network target at install time"
   fi
 
-  # The Foundation no longer takes pushed metrics: its OTel endpoint was turned off on 26.10.2026
-  # and it scrapes the client's own :9143 instead. So the push setup is never switched on by
-  # default (it configured an exporter to a dead endpoint, failing about once a second); on a
-  # testnet validator the Foundation's collector has to be let through to :9143 instead.
-  # On every testnet node: the role may still come from node.toml later on (re-runs), not from here.
-  if [[ "$NETWORK" == "testnet" ]] && (( WITH_VDP_OTEL == 0 )); then
+  if [[ "$NETWORK" == "testnet" ]]; then
     info "VDP metrics (testnet validators): the Foundation scrapes :9143. Let its collector through, above the deny rule:"
     info "  sudo ufw insert 1 allow from 84.32.32.227 to any port 9143 proto tcp comment 'Monad Foundation monitoring'"
     info "  https://docs.monad.xyz/node-ops/upgrade-instructions/prometheus-metrics-migration"
@@ -565,9 +545,8 @@ step_preflight() {
   fi
 
   if [[ ! -x "$DOCTOR_PATH" ]]; then
-    warn "monad-doctor not found at $DOCTOR_PATH — skipping preflight"
-    warn "Get it: git clone https://github.com/BeeHiveTeam/monad-tools.git"
-    return 0
+    err "Missing monad-doctor. Use the complete reviewed repository for preflight."
+    return 1
   fi
 
   if (( DRY_RUN )); then
@@ -601,13 +580,16 @@ step_preflight() {
 
 # Require exactly the expected primary key. Subkey fingerprints do not authorize
 # an unrelated primary key in the same keyring.
-archive_key_matches() {
-  local metadata primaries
+archive_key_matches() (
+  local metadata primaries gpg_home
   [[ -s "$1" ]] || return 1
-  metadata=$(gpg --batch --no-options --with-colons --show-keys "$1" 2>/dev/null) || return 1
+  # A fresh cloud image may lack ~/.gnupg. Never depend on operator keyrings.
+  gpg_home=$(mktemp -d) || return 1
+  trap 'rm -rf -- "$gpg_home"' EXIT
+  metadata=$(gpg --batch --no-options --homedir "$gpg_home" --with-colons --show-keys "$1" 2>/dev/null) || return 1
   primaries=$(awk -F: '$1=="pub" { primary=1 } $1=="fpr" && primary { print $10; primary=0 }' <<<"$metadata")
   [[ "$primaries" == "$MONAD_APT_KEY_FINGERPRINT" && "$primaries" =~ ^[A-F0-9]{40}$ ]]
-}
+)
 
 install_archive_key() (
   # Keep the previous trust file intact until the complete replacement passes verification.
@@ -770,6 +752,11 @@ step_triedb_partition() {
 
   # Already done? Skip silently.
   if [[ -L /dev/triedb ]]; then
+    if [[ -n "$TRIEDB_PARTITION_DEV" ]]; then
+      local attached
+      attached=$(lsblk -dn -o PKNAME /dev/triedb) || return 1
+      [[ "$attached" == "${TRIEDB_PARTITION_DEV#/dev/}" ]] || { err "Existing TrieDB is on another disk"; return 1; }
+    fi
     ok "/dev/triedb already exists — skipping partition step"
     return 0
   fi
@@ -812,12 +799,16 @@ step_triedb_partition() {
     local partuuid
     partuuid=$(lsblk -no PARTUUID "/dev/$existing_triedb_part" 2>/dev/null | tr -d ' ')
     if [[ -n "$partuuid" ]]; then
+      if (( DRY_RUN )); then
+        info "[dry-run] Would restore the missing TrieDB link for PARTUUID=$partuuid."
+        return 0
+      fi
       info "Found existing 'triedb' partition /dev/$existing_triedb_part (PARTUUID=$partuuid) — recovering udev rule"
       local rule=/etc/udev/rules.d/99-triedb.rules
       backup_file "$rule"
       cat >"$rule" <<EOF
 # monad-validator-setup ${TS} (recovered from existing partition)
-ENV{ID_PART_ENTRY_UUID}=="${partuuid}", MODE="0666", SYMLINK+="triedb"
+ENV{ID_PART_ENTRY_UUID}=="${partuuid}", GROUP="monad", MODE="0660", SYMLINK+="triedb"
 EOF
       udevadm control --reload-rules 2>/dev/null || true
       udevadm trigger 2>/dev/null || true
@@ -1021,6 +1012,7 @@ EOF
     err "Could not read PARTUUID of $part_dev"
     return 1
   fi
+  NEW_TRIEDB_UUID=$partuuid
   ok "Created $part_dev (PARTUUID=$partuuid)"
 
   # Write udev rule per docs (step_triedb_symlink would also do this, but we do
@@ -1029,7 +1021,7 @@ EOF
   backup_file "$rule"
   cat >"$rule" <<EOF
 # monad-validator-setup ${TS}
-ENV{ID_PART_ENTRY_UUID}=="${partuuid}", MODE="0666", SYMLINK+="triedb"
+ENV{ID_PART_ENTRY_UUID}=="${partuuid}", GROUP="monad", MODE="0660", SYMLINK+="triedb"
 EOF
   ok "Wrote $rule"
   run "reloading udev" udevadm control --reload-rules || true
@@ -1042,22 +1034,14 @@ EOF
   fi
 }
 
-# ===== Step: format triedb partition (optional, runs once per docs) =====
-# Per docs: systemctl start monad-mpt; journalctl -u monad-mpt -n 14
-# Only run when explicitly requested (--triedb-format) OR interactive yes.
-# Skipped if monad-mpt unit not installed, /dev/triedb missing, or partition
-# is already formatted (monad-mpt is a one-shot — second run is a no-op but
-# we don't want to look like we're "re-formatting" needlessly).
+# Initialization is destructive. A service timestamp says nothing about
+# which device was used on a previous boot.
 step_triedb_format() {
-  section "Triedb partition format (one-shot, auto)"
-
-  if ! systemctl cat monad-mpt >/dev/null 2>&1; then
-    info "monad-mpt service not installed (ships with monad package) — skipping"
-    return 0
-  fi
-  if [[ ! -L /dev/triedb ]]; then
-    info "/dev/triedb not present — partition first or skip"
-    return 0
+  section "TrieDB initialization"
+  (( DRY_RUN )) && return 0
+  if [[ ! -L /dev/triedb || ! -e /dev/triedb ]]; then
+    err "Missing or broken /dev/triedb. Refusing initialization."
+    return 1
   fi
   local unit state
   for unit in monad-bft monad-execution monad-rpc; do
@@ -1068,36 +1052,37 @@ step_triedb_format() {
       *) err "Cannot initialize TrieDB while $unit has state '$state'"; return 1 ;;
     esac
   done
-  # Idempotency: skip only when monad-mpt has ACTUALLY been started and
-  # exited cleanly. ExecMainStatus=0 alone matches a never-started unit too
-  # (default value before first run), which made us skip on a fresh install
-  # and leave triedb unformatted. Cross-check with ExecMainStartTimestamp:
-  # empty timestamp = never started.
-  local last_run main_status
-  last_run=$(systemctl show monad-mpt -p ExecMainStartTimestamp --value 2>/dev/null)
-  main_status=$(systemctl show monad-mpt -p ExecMainStatus --value 2>/dev/null)
-  if [[ -n "$last_run" && "$main_status" == "0" ]]; then
-    ok "monad-mpt already ran successfully ($last_run) — triedb formatted"
-    return 0
+  if [[ -z ${NEW_TRIEDB_UUID:-} ]]; then
+    if timeout "$MPT_PROBE_TIMEOUT" monad-mpt --storage /dev/triedb >/dev/null 2>&1; then
+      info "Existing readable TrieDB. Keeping it unchanged."
+      return 0
+    fi
+    err "Cannot read existing TrieDB. Never initializing an adopted device."
+    return 1
   fi
-
-  # Auto-run: monad-mpt is a one-shot systemd service. If /dev/triedb exists
-  # and monad-mpt hasn't run successfully yet, we want it to run — there's no
-  # reason to make the operator wait for a prompt here. Idempotent on re-run
-  # (we already skipped above if ExecMainStatus=0).
-  info "Running triedb format (auto — /dev/triedb present, monad-mpt not yet completed)"
-
-  if (( DRY_RUN )); then
-    echo "  ${C_DIM}[dry-run] systemctl start monad-mpt${C_RESET}"
-    return 0
+  local uuid
+  uuid=$(lsblk -dn -o PARTUUID /dev/triedb) || return 1
+  if [[ $uuid != "$NEW_TRIEDB_UUID" ]]; then
+    err "TrieDB device changed after partitioning."
+    return 1
   fi
-
+  systemctl cat monad-mpt >/dev/null 2>&1 || return 1
+  # The partition was created during this run after destructive confirmation.
+  # Never use a previous invocation's --triedb-format as permission to reinitialize.
+  NEW_TRIEDB_UUID=""
   run "starting monad-mpt (one-shot)" systemctl start monad-mpt || {
     err "monad-mpt failed — last 14 lines:"
     journalctl -u monad-mpt -n 14 --no-pager >&2 || true
     return 1
   }
-  ok "monad-mpt completed — triedb partition ready"
+  # A condition-skipped oneshot can return zero from systemctl start.
+  # Re-read the same partition and never retry initialization automatically.
+  if [[ $(lsblk -dn -o PARTUUID /dev/triedb) != "$uuid" ]] ||
+     ! timeout "$MPT_PROBE_TIMEOUT" monad-mpt --storage /dev/triedb >/dev/null 2>&1; then
+    err "Cannot verify newly initialized TrieDB. Inspect monad-mpt before continuing."
+    return 1
+  fi
+  ok "monad-mpt completed — triedb partition readable"
 }
 
 # ===== Step: customize node.toml (optional) =====
@@ -1211,7 +1196,7 @@ step_node_toml_customize() {
     if (( name_is_valid == 0 )); then
       # hostname can legally contain characters the moniker charset rejects; sanitise so the
       # auto-default never trips the validation we just added.
-      local default_name="BeeHive-$(hostname -s 2>/dev/null | tr -c 'A-Za-z0-9._-' '-' | cut -c1-50)"
+      local default_name="BeeHive-$(hostname -s 2>/dev/null | cut -c1-50 | tr -c 'A-Za-z0-9._-\n' '-')"
       [[ "$default_name" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || default_name="BeeHive-node"
       if (( NON_INTERACTIVE )); then
         name_target="$default_name"
@@ -1857,7 +1842,7 @@ step_snapshot_restore() {
   # The thing this gate protects is /dev/triedb, and the ledger directory is a poor proxy for
   # it: right after a snapshot restore (or after monad-cruft.timer does its hourly cleanup) the
   # ledger can be well under 100 MB while triedb holds hundreds of GB. The documented re-run
-  # `--skip-preflight --with-vdp-otel` keeps WITH_SNAPSHOT_RESTORE=1, so that window meant
+  # `--skip-preflight` keeps WITH_SNAPSHOT_RESTORE=1, so that window meant
   # `monad-mpt --truncate` wiping a fully synced database. Ask triedb itself as well.
   local triedb_populated=0
   if (( ${#running[@]} )); then
@@ -1937,6 +1922,13 @@ step_snapshot_restore() {
     err "Failed to download $snap_url — nothing destroyed, triedb is untouched."
     err "Check connectivity to the bucket and re-run."
     rm -f "$snap_script"
+    return 1
+  fi
+  # Syntax alone cannot establish that a downloaded script is trusted.
+  if [[ ! ${SNAPSHOT_HELPER_SHA256:-} =~ ^[a-fA-F0-9]{64}$ ]] ||
+     ! printf '%s  %s\n' "$SNAPSHOT_HELPER_SHA256" "$snap_script" | sha256sum -c --status -; then
+    err "Unverified snapshot helper. Set SNAPSHOT_HELPER_SHA256 after review."
+    rm -f -- "$snap_script"
     return 1
   fi
   if [[ ! -s "$snap_script" ]] || ! head -1 "$snap_script" | grep -qE '^#!|^#|^set ' || ! bash -n "$snap_script"; then
@@ -2023,6 +2015,15 @@ mip8_guard_blocks_start() {
 step_start_services() {
   section "Start monad services (FINAL — opt-in)"
 
+  if (( NON_INTERACTIVE && ! WITH_START_SERVICES )); then
+    info "Startup not requested. Review configuration and keys before enabling services."
+    return 0
+  fi
+  if (( DRY_RUN )); then
+    info "[dry-run] Startup requires a separate readiness check after provisioning."
+    return 0
+  fi
+
   if ! systemctl is-active --quiet monad-bft && mip8_guard_blocks_start; then
     err "Refusing to start: this network has a MONAD_TEN (MIP-8) hardfork scheduled, and the"
     err "database has no page-encoded timeline. monad-bft would abort at startup."
@@ -2043,9 +2044,8 @@ step_start_services() {
     systemctl cat "$s" >/dev/null 2>&1 || missing+=("$s")
   done
   if (( ${#missing[@]} > 0 )); then
-    info "Skipped — services not installed yet: ${missing[*]}"
-    info "(Install monad package first via step_monad_install)"
-    return 0
+    err "Missing services: ${missing[*]}. Check monad and monad-services."
+    return 1
   fi
 
   # Hard prerequisite checks — refuse to start if obvious dealbreakers are
@@ -2119,50 +2119,15 @@ step_start_services() {
     return 1
   fi
 
-  # Skip if all already active — BUT if we just modified node.toml or keys
-  # this run (e.g. full→validator promotion), the running services don't
-  # know about the change. Try monad-debug-node reload-config first (hot
-  # reload, no service downtime); fall back to `systemctl restart monad-bft`.
-  local active_all=1
+  # No implicit restart if another operator started a unit during setup.
+  local state
   for s in "${services[@]}"; do
-    systemctl is-active --quiet "$s" || { active_all=0; break; }
+    state=$(systemctl show "$s" -p ActiveState --value) || return 1
+    case "$state" in
+      inactive|failed) ;;
+      *) err "$s changed state during setup. Inspect it manually."; return 1 ;;
+    esac
   done
-  if (( active_all )); then
-    if (( NODE_RECONFIGURED == 0 )); then
-      ok "All services already active: ${services[*]}"
-      return 0
-    fi
-    # Reconfigured in this run — propagate changes.
-    if [[ -n "$ROLE_TRANSITION" ]]; then
-      info "Applying role transition ($ROLE_TRANSITION) to running monad-bft…"
-    else
-      info "node.toml / keys changed this run — reloading monad-bft config…"
-    fi
-    if (( DRY_RUN )); then
-      echo "  ${C_DIM}[dry-run] monad-debug-node reload-config OR systemctl restart monad-bft${C_RESET}"
-      return 0
-    fi
-    local sock=/home/monad/monad-bft/controlpanel.sock
-    if command -v monad-debug-node >/dev/null 2>&1 && [[ -e "$sock" ]]; then
-      if sudo -u monad monad-debug-node --control-panel-ipc-path "$sock" reload-config 2>>"$LOG_FILE"; then
-        ok "monad-bft reloaded config without restart (no downtime)"
-        return 0
-      fi
-      warn "reload-config failed — falling back to systemctl restart monad-bft"
-    fi
-    if ! run "restarting monad-bft to pick up new config" systemctl restart monad-bft; then
-      err "monad-bft restart failed — check journal"
-      return 1
-    fi
-    sleep 3
-    if systemctl is-active --quiet monad-bft; then
-      ok "monad-bft restarted with new config"
-    else
-      err "monad-bft not active after restart — check: journalctl -u monad-bft -n 50"
-      return 1
-    fi
-    return 0
-  fi
 
   local proceed=0
   if (( WITH_START_SERVICES )); then
@@ -2181,13 +2146,6 @@ step_start_services() {
   if (( proceed == 0 )); then
     info "Skipped — start manually when ready:"
     for s in "${services[@]}"; do info "  sudo systemctl enable --now $s"; done
-    return 0
-  fi
-
-  if (( DRY_RUN )); then
-    echo "  ${C_DIM}[dry-run] chown -R monad:monad /home/monad/${C_RESET}"
-    echo "  ${C_DIM}[dry-run] systemctl enable ${services[*]}${C_RESET}"
-    echo "  ${C_DIM}[dry-run] systemctl start  ${services[*]}${C_RESET}"
     return 0
   fi
 
@@ -2339,7 +2297,7 @@ step_iptables_ddos() {
 # ===== Step: /dev/triedb SYMLINK udev rule =====
 # Per docs:
 #   PARTUUID=$(lsblk -o PARTUUID $TRIEDB_DRIVE | tail -n 1)
-#   echo "ENV{ID_PART_ENTRY_UUID}==\"$PARTUUID\", MODE=\"0666\", SYMLINK+=\"triedb\"" \
+#   echo "ENV{ID_PART_ENTRY_UUID}==\"$PARTUUID\", GROUP=\"monad\", MODE=\"0660\", SYMLINK+=\"triedb\"" \
 #     | tee /etc/udev/rules.d/99-triedb.rules
 step_triedb_symlink() {
   section "TriedB SYMLINK udev rule (per docs)"
@@ -2364,10 +2322,8 @@ step_triedb_symlink() {
     return
   fi
 
-  local content="# monad-validator-setup ${TS}
-ENV{ID_PART_ENTRY_UUID}==\"${partuuid}\", MODE=\"0666\", SYMLINK+=\"triedb\"
-"
-  if [[ -f "$rule" ]] && [[ "$(cat "$rule" 2>/dev/null)" == "$content" ]]; then
+  local content="ENV{ID_PART_ENTRY_UUID}==\"${partuuid}\", GROUP=\"monad\", MODE=\"0660\", SYMLINK+=\"triedb\""
+  if [[ -f "$rule" ]] && grep -Fxq "$content" "$rule"; then
     ok "udev rule for triedb SYMLINK already in place (PARTUUID=$partuuid)"
     return
   fi
@@ -2376,7 +2332,7 @@ ENV{ID_PART_ENTRY_UUID}==\"${partuuid}\", MODE=\"0666\", SYMLINK+=\"triedb\"
     return
   fi
   backup_file "$rule"
-  echo "$content" >"$rule"
+  printf '# monad-validator-setup %s\n%s\n' "$TS" "$content" >"$rule" || return 1
   ok "Wrote $rule (PARTUUID=$partuuid)"
   run "reloading udev" udevadm control --reload-rules
 }
@@ -2396,6 +2352,56 @@ node_toml_split() {
 #   curl -o /home/monad/monad-bft/config/node.toml \
 #        $MF_BUCKET/config/<network>/latest/<full-node-node.toml | node.toml>
 # Validator template is `node.toml`; full-node template is `full-node-node.toml`.
+validate_node_config() {
+  python3 -I - "$1" "${2:-}" "$NETWORK" <<'PYCONFIG'
+import sys
+import tomllib
+
+def inspect(table):
+    if isinstance(table, dict):
+        if "deterministic_raptorcast_rollout" in table:
+            sys.exit("Remove obsolete deterministic_raptorcast_rollout before continuing")
+        for item in table.values():
+            inspect(item)
+    elif isinstance(table, list):
+        for item in table:
+            inspect(item)
+
+with open(sys.argv[1], "rb") as config:
+    data = tomllib.load(config)
+inspect(data)
+if data.get("network_name") != sys.argv[3]:
+    sys.exit("Missing or conflicting network_name in node.toml")
+role = sys.argv[2]
+if role:
+    expected = {"testnet": {"validator": 250, "full": 450}, "mainnet": {"validator": 350, "full": 600}}[sys.argv[3]]
+    if data.get("peer_discovery", {}).get("max_num_peers") != expected[role]:
+        sys.exit("Cannot confirm the role of the downloaded node.toml")
+PYCONFIG
+}
+
+# Stage the template on the destination filesystem. Do not stop an active
+# validator or write the live file while a download is in progress.
+install_node_template() (
+  local file=$1 url=$2 tmp svc state
+  tmp=$(mktemp -- "$file.new.XXXXXXXX") || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  run "downloading $NODE_TYPE template" curl -fsSL --max-time 30 -o "$tmp" "$url" || return 1
+  validate_node_config "$tmp" "$NODE_TYPE" || return 1
+  chown monad:monad "$tmp" && chmod 0644 "$tmp" || return 1
+  for svc in monad-bft monad-execution monad-rpc; do
+    state=$(systemctl show "$svc" -p ActiveState --value) || return 1
+    case "$state" in
+      inactive|failed) ;;
+      *) err "Cannot change node.toml while $svc is $state. Schedule maintenance."; return 1 ;;
+    esac
+  done
+  if [[ -e "$file" ]]; then
+    backup_file "$file" || return 1
+  fi
+  mv -T -- "$tmp" "$file" || return 1
+)
+
 step_config_files() {
   section "Bootstrap config files (.env + node.toml)"
 
@@ -2406,6 +2412,13 @@ step_config_files() {
 
   local env_file=/home/monad/.env
   local node_toml=/home/monad/monad-bft/config/node.toml
+  if [[ -L "$node_toml" || -L "$env_file" ]]; then
+    err "Refusing to manage symlinked bootstrap files"
+    return 1
+  fi
+  if [[ -f "$node_toml" ]]; then
+    validate_node_config "$node_toml" || return 1
+  fi
   local toml_name
   if [[ "$NODE_TYPE" == "validator" ]]; then
     toml_name="node.toml"
@@ -2421,13 +2434,13 @@ step_config_files() {
   elif (( DRY_RUN )); then
     echo "  ${C_DIM}[dry-run] curl -o $env_file $env_url${C_RESET}"
   else
-    mkdir -p "$(dirname "$env_file")"
-    if run "downloading .env (${NETWORK})" curl -fsSL --max-time 30 -o "$env_file" "$env_url"; then
-      chown monad:monad "$env_file" 2>/dev/null || true
-      chmod 0644 "$env_file"
-      ok "Wrote $env_file (from $env_url)"
-    else
-      warn "Failed to download .env — operator must place manually"
+    mkdir -p "$(dirname "$env_file")" || return 1
+    local env_tmp
+    env_tmp=$(mktemp "$env_file.new.XXXXXXXX") || return 1
+    if ! run "downloading .env ($NETWORK)" curl -fsSL --max-time 30 -o "$env_tmp" "$env_url" ||
+       [[ ! -s $env_tmp ]] || ! chown monad:monad "$env_tmp" || ! mv -T -- "$env_tmp" "$env_file"; then
+      rm -f -- "$env_tmp"
+      err "Cannot install .env"
       return 1
     fi
   fi
@@ -2501,59 +2514,21 @@ step_config_files() {
     # under --non-interactive, so a re-run could wipe a working config without anyone agreeing
     # to it. Requires typing "yes", or ALLOW_TEMPLATE_REPLACE=1 for unattended runs.
     elif confirm_destructive "Replace node.toml with the ${NODE_TYPE} template? This DISCARDS local edits (peers, prometheus, round_span, node_name, name-record signature). Backup is created." "${ALLOW_TEMPLATE_REPLACE:-0}"; then
-      # Stop services if running — replacing node.toml under a live node
-      # would cause an immediate config-reload mid-flight.
-      # Same trap as the snapshot step: the three units are independent, so testing only
-      # monad-bft misses "bft crashed, execution still running" and rewrites node.toml under a
-      # live process.
-      local services_were_active=0
-      local _svc _running=""
-      for _svc in monad-bft monad-execution monad-rpc; do
-        systemctl is-active --quiet "$_svc" 2>/dev/null && _running+="$_svc "
-      done
-      if [[ -n "$_running" ]]; then
-        services_were_active=1
-        warn "Stopping active services (${_running% }) before replacing node.toml…"
-        run "stopping services" systemctl stop monad-bft monad-execution monad-rpc || true
-      fi
-      cp -a "$node_toml" "${node_toml}.${existing_type}-backup.${TS}"
-      ok "Backed up: ${node_toml}.${existing_type}-backup.${TS}"
-      if run "downloading node.toml (${NODE_TYPE} on ${NETWORK})" \
-           curl -fsSL --max-time 30 -o "$node_toml" "$toml_url"; then
-        chown monad:monad "$node_toml" 2>/dev/null || true
-        chmod 0644 "$node_toml"
-        ok "Replaced $node_toml with ${NODE_TYPE} template"
-        NODE_RECONFIGURED=1
-        ROLE_TRANSITION="${existing_type}→${NODE_TYPE}"
-        # A full template swap can invalidate the on-disk chain state, so the
-        # ledger is suspect and a snapshot re-import is justified here.
-        LEDGER_SUSPECT=1
-      else
-        warn "Download failed — restoring backup"
-        cp -a "${node_toml}.${existing_type}-backup.${TS}" "$node_toml"
-        return 1
-      fi
-      # If we stopped services, mark for snapshot restore + restart in
-      # later steps. The role transition means stale ledger is suspect.
-      (( services_were_active )) && info "Services will restart after remaining steps."
+      install_node_template "$node_toml" "$toml_url" || return 1
+      NODE_RECONFIGURED=1
+      ROLE_TRANSITION="${existing_type}→${NODE_TYPE}"
+      LEDGER_SUSPECT=1
     else
       info "Keeping existing ${existing_type}-template node.toml"
+      return 1
     fi
   elif [[ -f "$node_toml" ]]; then
     info "node.toml already present (${existing_type:-unknown} template) — keeping"
   elif (( DRY_RUN )); then
     echo "  ${C_DIM}[dry-run] curl -o $node_toml $toml_url${C_RESET}"
   else
-    mkdir -p "$(dirname "$node_toml")"
-    if run "downloading node.toml (${NODE_TYPE} on ${NETWORK})" \
-         curl -fsSL --max-time 30 -o "$node_toml" "$toml_url"; then
-      chown monad:monad "$node_toml" 2>/dev/null || true
-      chmod 0644 "$node_toml"
-      ok "Wrote $node_toml (from $toml_url)"
-    else
-      warn "Failed to download node.toml — operator must place manually"
-      return 1
-    fi
+    mkdir -p "$(dirname "$node_toml")" || return 1
+    install_node_template "$node_toml" "$toml_url" || return 1
   fi
 
   # Ensure REMOTE_VALIDATORS_URL / REMOTE_FORKPOINT_URL are set in .env.
@@ -2636,67 +2611,22 @@ step_io_scheduler() {
 
   local target="$TRIEDB_DEV"
 
-  # Priority 1: explicit --triedb-dev= flag (already set in $target)
-
-  # Priority 2: /dev/triedb symlink — authoritative, set by monad-mpt config
-  if [[ -z "$target" && -L /dev/triedb ]]; then
-    local triedb_part triedb_disk
-    triedb_part=$(readlink -f /dev/triedb 2>/dev/null)
-    triedb_part="${triedb_part##*/}"
-    triedb_disk=$(lsblk -no PKNAME "/dev/${triedb_part}" 2>/dev/null | head -1)
-    if [[ -n "$triedb_disk" ]]; then
-      target="$triedb_disk"
-      info "Detected triedb device from /dev/triedb → /dev/${triedb_part} (disk: $target)"
-    fi
+  # Never guess a disk. A raw database of another service can look unused.
+  local rule=/etc/udev/rules.d/60-monad-triedb-scheduler.rules
+  if [[ -f $rule ]]; then
+    warn "Review existing scheduler rule $rule. It may apply to unrelated disks."
   fi
-
-  # Priority 3: find an UNUSED NVMe — not part of OS RAID, not mounted, no role.
-  # Avoid the dangerous "largest NVMe" guess that may pick the OS disk on
-  # asymmetric setups where multiple disks share the same size.
-  if [[ -z "$target" ]]; then
-    local root_src root_dev parts_under_root=()
-    root_src=$(findmnt -no SOURCE / 2>/dev/null)
-    root_dev="${root_src##*/}"
-    if [[ -n "$root_dev" && -e "/sys/block/$root_dev/md" ]]; then
-      while IFS= read -r m; do
-        parts_under_root+=("$m")
-      done < <(ls "/sys/block/$root_dev/md/" 2>/dev/null | sed -n 's/^dev-//p')
-    fi
-
-    local best=""
-    while IFS= read -r disk; do
-      [[ -z "$disk" ]] && continue
-      # Reject if any partition is a member of the root md array
-      local skip=0
-      for m in "${parts_under_root[@]}"; do
-        if lsblk -ln -o NAME "/dev/$disk" 2>/dev/null | grep -qx "$m"; then skip=1; break; fi
-      done
-      (( skip )) && continue
-      # Reject if anything under this disk is mounted at /
-      if lsblk -ln -o MOUNTPOINT "/dev/$disk" 2>/dev/null | grep -qx "/"; then continue; fi
-      # Reject if disk has any non-swap mounts (already in use for something)
-      if lsblk -ln -o MOUNTPOINT "/dev/$disk" 2>/dev/null \
-         | grep -vE '^$|^\[SWAP\]$' | grep -q .; then continue; fi
-      # Pick the largest among remaining (unused) candidates.
-      local size_b
-      size_b=$(lsblk -bdn -o SIZE "/dev/$disk" 2>/dev/null)
-      if [[ -z "$best" ]] || (( size_b > $(lsblk -bdn -o SIZE "/dev/$best" 2>/dev/null || echo 0) )); then
-        best="$disk"
-      fi
-    done < <(lsblk -dn -o NAME,TYPE 2>/dev/null | awk '$2=="disk" && $1 ~ /^nvme/ {print $1}')
-
-    if [[ -n "$best" ]]; then
-      target="$best"
-      info "/dev/triedb not present — picked unused NVMe '$target' as triedb candidate"
-      info "(safer than 'largest NVMe' — won't accidentally select the OS disk)"
-    fi
-  fi
-
-  if [[ -z "$target" ]]; then
-    warn "No NVMe found — cannot tune IO scheduler"
+  if [[ -z $target ]]; then
+    info "Leaving all I/O schedulers unchanged (opt in with --triedb-dev)."
     return 0
   fi
-
+  target=${target#/dev/}
+  local parent
+  parent=$(lsblk -dn -o PKNAME /dev/triedb) || return 1
+  [[ $target =~ ^nvme[0-9]+n[0-9]+$ && $target == "$parent" ]] || {
+    err "Requested scheduler target is not the TrieDB parent device"
+    return 1
+  }
   local sched_file="/sys/block/$target/queue/scheduler"
   if [[ ! -f "$sched_file" ]]; then
     warn "$sched_file does not exist — skipping"
@@ -2711,33 +2641,12 @@ step_io_scheduler() {
     if (( DRY_RUN )); then
       echo "  ${C_DIM}[dry-run] echo mq-deadline > $sched_file${C_RESET}"
     else
-      echo mq-deadline > "$sched_file" && ok "$target: scheduler $cur → mq-deadline"
+      echo mq-deadline > "$sched_file" || return 1
+      ok "$target: scheduler $cur → mq-deadline"
     fi
   fi
 
-  # Persist via udev rule.
-  # NOTE: match by attribute (rotational=0 → SSD), not by exact device name.
-  # Hardcoding KERNEL=="nvme1n1" silently breaks if the operator swaps the
-  # disk (RMA, upgrade) — udev no longer applies the scheduler.
-  local rule=/etc/udev/rules.d/60-monad-triedb-scheduler.rules
-  local rule_content="# monad-validator-setup ${TS}
-# Apply mq-deadline to all NVMe SSDs (matches by attribute, not name).
-# Required for triedb performance per Monad operator feedback.
-ACTION==\"add|change\", SUBSYSTEM==\"block\", KERNEL==\"nvme*\", \\
-  ATTR{queue/rotational}==\"0\", ATTR{queue/scheduler}=\"mq-deadline\"
-"
-  if [[ -f "$rule" ]] && [[ "$(cat "$rule")" == "$rule_content" ]]; then
-    ok "udev rule already in place"
-    return 0
-  fi
-  if (( DRY_RUN )); then
-    echo "  ${C_DIM}[dry-run] write udev rule $rule${C_RESET}"
-    return 0
-  fi
-  echo "$rule_content" >"$rule"
-  ok "Wrote udev rule (persists across reboots)"
-  run "reloading udev" udevadm control --reload-rules || \
-    warn "udev rule written but reload failed — will apply on next boot"
+  info "Runtime scheduler only. No global udev rule written."
 }
 
 # ===== Step: CVE mitigations =====
@@ -2904,7 +2813,7 @@ except Exception:
 if isinstance(v, bool) or v is None:
     sys.exit(0)
 s = str(v)
-ok = {"monad_version": r"[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.~+-]*", "hardfork_timestamp": r"[0-9]+"}[path[-1]]
+ok = {"monad_services_version": r"[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.~+-]*", "monad_version": r"[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.~+-]*", "hardfork_timestamp": r"[0-9]+"}[path[-1]]
 if re.fullmatch(ok, s):
     print(s)
 ' "$net" "$field"
@@ -2925,78 +2834,74 @@ if re.fullmatch(ok, s):
   return 0
 }
 
-# MF's approved monad version for $NETWORK, from docs.monad.xyz/networks.json; empty when the
-# network is unset or the file is unreachable. One reader for the fresh install and the re-run, so
-# the two cannot disagree about which version a network should be on.
-monad_network_target() {
-  [[ -n "$NETWORK" ]] && command -v curl >/dev/null 2>&1 || return 0
-  curl -fsS -m 5 -H 'User-Agent: BeeHive/monad-tools' \
-    https://docs.monad.xyz/networks.json 2>/dev/null | networks_json_field "$NETWORK" monad_version
-}
+install_with_rpc_guard() (
+  local dir=/run/systemd/system/monad-rpc.service.d guard state before after rc=0
+  state=$(systemctl show monad-rpc -p ActiveState --value) || return 1
+  case "$state" in
+    inactive|failed) ;;
+    *) err "RPC is not stopped. Use a maintenance window."; return 1 ;;
+  esac
+  mkdir -p "$dir" || return 1
+  guard=$(mktemp "$dir/90-setup-XXXXXXXX.conf") || return 1
+  trap 'rm -f -- "$guard"; systemctl daemon-reload || exit 1' EXIT
+  # The guard file itself exists until this subshell exits.
+  printf '[Unit]\nConditionPathExists=!%s\n' "$guard" >"$guard" || return 1
+  systemctl daemon-reload || return 1
+  before=$(systemctl show monad-rpc -p UnitFileState --value) || return 1
+  run "installing Monad packages" apt-get install --no-remove -y "$@" || rc=1
+  # The package enables RPC on first install even if the runtime guard
+  # suppressed its initial start. Startup must remain explicitly opt-in.
+  after=$(systemctl show monad-rpc -p UnitFileState --value) || return 1
+  if [[ ( -z $before || $before == disabled ) && $after == enabled ]]; then
+    run "keeping new RPC disabled until activation" systemctl disable monad-rpc || return 1
+    [[ $(systemctl show monad-rpc -p UnitFileState --value) == disabled ]] || return 1
+  fi
+  return "$rc"
+)
 
-# ===== Step: monad apt repo + package =====
+# Read both releases from a single snapshot. The two packages have
+# independent version numbers. Never silently upgrade a running node.
 step_monad_install() {
-  section "Monad package"
-
+  section "Monad packages"
   local sources_file=/etc/apt/sources.list.d/category-labs.sources
-  # Already installed?
-  if dpkg -l monad 2>/dev/null | grep -qE '^.i  monad'; then
-    local cur
-    cur=$(dpkg-query -W -f='${Version}' monad)
-    ok "monad already installed (version $cur)"
+  local target_version="$MONAD_PKG_VERSION" rpc_version="${MONAD_SERVICES_VERSION:-}"
+  local manifest pkg target current
+  local -a missing=()
+  if [[ -z "$target_version" && -z "$rpc_version" ]]; then
+    manifest=$(curl -fsS -m 10 https://docs.monad.xyz/networks.json) || return 1
+    target_version=$(networks_json_field "$NETWORK" monad_version <<<"$manifest")
+    rpc_version=$(networks_json_field "$NETWORK" monad_services_version <<<"$manifest")
+  fi
+  for pkg in monad monad-services; do
+    target=$target_version
+    [[ $pkg == monad ]] || target=$rpc_version
+    if [[ ! $target =~ ^[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.~+-]*$ ]]; then
+      err "Missing or invalid $pkg target. Verify networks.json or explicitly pin BOTH packages."
+      return 1
+    fi
+    info "Package target for $NETWORK: $pkg=$target"
+    if dpkg -l "$pkg" 2>/dev/null | grep -qE "^.i  ${pkg} "; then
+      current=$(dpkg-query -W -f='${Version}' "$pkg") || return 1
+      if [[ $current != "$target" ]]; then
+        err "$pkg installed=$current, target=$target. Use the official maintenance procedure. No automatic upgrade or downgrade."
+        return 1
+      fi
+    else
+      missing+=("$pkg=$target")
+    fi
+  done
+  step_firewall || { err "Firewall setup incomplete"; return 1; }
+  if (( ${#missing[@]} == 0 )); then
     if [[ -f "$sources_file" ]] && ! archive_key_matches "$MONAD_APT_KEYRING"; then
       run "updating verified Category Labs archive key" install_archive_key || return 1
     fi
-    # A re-run used to return here without looking at the hold, so a package left unheld stayed
-    # unheld — and the repo carries every network's versions, so a plain `apt upgrade` then
-    # installs whatever is newest, approved for this network or not. The fresh-install path
-    # below holds; this one now does too.
-    if ! dpkg -l monad 2>/dev/null | grep -qE '^hi  monad'; then
-      # run() returns success under --dry-run without running anything, so only claim the pin
-      # when it was applied.
-      run "holding monad package version" apt-mark hold monad || return 1
-      if (( DRY_RUN == 0 )); then
-        ok "monad pinned at $cur (apt-mark hold)"
-      fi
-    fi
-    # Judge the gap against the network's target, not apt's candidate. The old hint was
-    # `apt install --only-upgrade monad`, which takes the candidate: 0.16.4 while testnet's
-    # target was 0.16.3.
-    local target=""
-    target=$(monad_network_target)
-    if [[ -n "$target" && "$target" != "$cur" ]] && dpkg --compare-versions "$cur" gt "$target"; then
-      # Ahead of the network's target: a downgrade is not a routine step (the database may not go
-      # back), so no command for it here (audit N6).
-      warn "${NETWORK} target per docs.monad.xyz/networks.json is monad=${target}; installed ${cur} is AHEAD of it."
-      info "Do not downgrade unless the Foundation says so for this version; check its announcements."
-    elif [[ -n "$target" && "$target" != "$cur" ]]; then
-      warn "${NETWORK} target per docs.monad.xyz/networks.json is monad=${target}; installed ${cur}."
-      info "Follow the upgrade instructions (including signing-key rotation where applicable):"
-      info "  https://docs.monad.xyz/node-ops/upgrade-instructions/v${target}"
-      info "  Verify archive primary fingerprint: $MONAD_APT_KEY_FINGERPRINT"
-      info "  sudo apt-get update"
-      info "  apt install --reinstall monad=${target} -y --allow-change-held-packages && apt-mark hold monad"
-    elif [[ -z "$target" ]]; then
-      local candidate=""
-      candidate=$(apt-cache policy monad 2>/dev/null | awk '/Candidate:/ {print $2; exit}')
-      if [[ -n "$candidate" && "$candidate" != "(none)" && "$candidate" != "$cur" ]]; then
-        info "Apt repo offers $candidate. The network target could not be read — check"
-        info "  https://docs.monad.xyz/networks.json before installing it; the repo serves every network."
-      fi
-    fi
+    run "holding Monad packages" apt-mark hold monad monad-services || return 1
     return 0
   fi
-
-  local target_version="$MONAD_PKG_VERSION"
-  if [[ -z "$target_version" ]]; then
-    target_version=$(monad_network_target)
-    if [[ -z "$target_version" ]]; then
-      err "Cannot verify the approved package version for $NETWORK in docs.monad.xyz/networks.json."
-      err "Retry or set MONAD_PKG_VERSION to the version in the verified network announcement."
-      return 1
-    fi
+  if (( ${#missing[@]} == 1 && ! DRY_RUN )); then
+    warn "A missing package may start services during installation."
+    confirm_destructive "Install ${missing[*]} on this existing node?" 0 || return 1
   fi
-  info "Package target for $NETWORK: monad=$target_version"
 
   # Install apt repo + key. Use a strict order: key first, sources file ONLY
   # after the key is on disk, apt-get update last. If any step fails, do not
@@ -3032,7 +2937,7 @@ Signed-By: ${MONAD_APT_KEYRING}
 EOF
       ok "Wrote $sources_file"
     fi
-    if (( need_key + need_sources > 0 )); then
+    if (( ${#missing[@]} > 0 )); then
       # Refresh package lists. If this fails, the repo is misconfigured — bail
       # out rather than letting the next `apt-get install` produce confusing
       # "Unable to locate package monad" output.
@@ -3047,29 +2952,25 @@ EOF
   fi
 
   if (( DRY_RUN )); then
-    echo "  ${C_DIM}[dry-run] apt install monad=${target_version}${C_RESET}"
+    echo "  ${C_DIM}[dry-run] apt install ${missing[*]}${C_RESET}"
     return 0
   fi
-
-  if ! run "installing monad=${target_version}" apt-get install -y "monad=${target_version}"; then
-    err "apt-get install monad=${target_version} failed — check $LOG_FILE"
-    return 1
-  fi
-  if ! dpkg -l monad 2>/dev/null | grep -qE '^.i  monad'; then
-    err "monad install failed (package not in installed state) — check $LOG_FILE"
-    return 1
-  fi
-  ok "monad ${target_version} installed"
-
-  # Hold the package so unattended-upgrades / accidental `apt upgrade` don't
-  # bump the version mid-epoch. Operators can `apt-mark unhold monad` to
-  # upgrade deliberately during a planned maintenance window.
-  if ! dpkg -l monad 2>/dev/null | grep -qE '^hi  monad'; then
-    run "holding monad package version" apt-mark hold monad || return 1
-    ok "monad pinned at $(dpkg-query -W -f='${Version}' monad) (apt-mark hold)"
+  # A fresh monad-services postinst can start RPC before any node config exists.
+  # A temporary condition suppresses only the NEW unit, never a running RPC.
+  if [[ " ${missing[*]} " == *" monad-services="* ]]; then
+    install_with_rpc_guard "${missing[@]}" || return 1
   else
-    ok "monad already on hold"
+    run "installing Monad packages" apt-get install --no-remove -y "${missing[@]}" || return 1
   fi
+  for pkg in monad monad-services; do
+    target=$target_version
+    [[ $pkg == monad ]] || target=$rpc_version
+    [[ $(dpkg-query -W -f='${db:Status-Status} ${Version}' "$pkg") == "installed $target" ]] || {
+      err "Could not confirm $pkg=$target after installation"
+      return 1
+    }
+  done
+  run "holding Monad packages" apt-mark hold monad monad-services || return 1
 
   # The monad package drops /etc/sysctl.d/90-monad-network-buffer.conf with
   # rmem_max=62500000 (and the other UDP buffer settings monad-bft needs).
@@ -3090,145 +2991,12 @@ EOF
   fi
 }
 
-# ===== Step: otelcol install (per docs) =====
-# Docs explicitly install otelcol from the OpenTelemetry GitHub release with a
-# pinned sha256, then copy the bundled config from /opt/monad/scripts/.
-# We do the same — skipping cleanly when:
-#   - otelcol-contrib is the active collector (operator has custom setup)
-#   - otelcol is already installed at the pinned (or newer) version
-step_otelcol_install() {
-  section "OTel collector install (per docs, v${OTEL_VERSION})"
-
-  if systemctl is-active --quiet otelcol-contrib 2>/dev/null; then
-    info "otelcol-contrib.service is active — leaving plain otelcol untouched"
-    info "(operator runs a custom collector; see docs/vdp-otel-push.md for VDP setup)"
-    return 0
-  fi
-
-  if command -v otelcol >/dev/null 2>&1; then
-    local cur
-    cur=$(otelcol --version 2>/dev/null | awk '{print $NF; exit}' | tr -d 'v')
-    if [[ -n "$cur" ]] && dpkg --compare-versions "$cur" ge "$OTEL_VERSION" 2>/dev/null; then
-      ok "otelcol $cur already installed (≥ $OTEL_VERSION required)"
-      return 0
-    fi
-    info "otelcol $cur present but < $OTEL_VERSION — will upgrade"
-  fi
-
-  if (( DRY_RUN )); then
-    echo "  ${C_DIM}[dry-run] download $OTEL_DEB_URL${C_RESET}"
-    echo "  ${C_DIM}[dry-run] sha256 verify against $OTEL_CHECKSUM${C_RESET}"
-    echo "  ${C_DIM}[dry-run] dpkg -i otelcol .deb${C_RESET}"
-    echo "  ${C_DIM}[dry-run] cp /opt/monad/scripts/otel-config.yaml /etc/otelcol/config.yaml${C_RESET}"
-    return 0
-  fi
-
-  local deb=/tmp/otelcol_linux_amd64.deb
-  if ! run "downloading otelcol .deb" curl -fsSL --max-time 120 -o "$deb" "$OTEL_DEB_URL"; then
-    err "Could not download otelcol from $OTEL_DEB_URL"
-    err "Check network reachability to github.com."
-    return 1
-  fi
-
-  if ! echo "${OTEL_CHECKSUM}  ${deb}" | sha256sum --check --quiet; then
-    err "OTel collector .deb sha256 mismatch — refusing to install"
-    err "Expected: ${OTEL_CHECKSUM}"
-    err "Actual:   $(sha256sum "$deb" | awk '{print $1}')"
-    err "Either GitHub serves a tampered file (very unlikely) or upstream rotated"
-    err "the release. Verify against docs.monad.xyz and update OTEL_CHECKSUM."
-    rm -f "$deb"
-    return 1
-  fi
-
-  if ! run "installing otelcol via dpkg" dpkg -i "$deb"; then
-    err "dpkg -i failed — see $LOG_FILE"
-    return 1
-  fi
-  rm -f "$deb"
-
-  # Pin otelcol so `apt upgrade` doesn't silently bump it past the
-  # sha256-pinned version we just installed (any future upgrade should be
-  # deliberate + manually-verified).
-  if ! dpkg -l otelcol 2>/dev/null | grep -qE '^hi  otelcol'; then
-    run "holding otelcol version" apt-mark hold otelcol || true
-    ok "otelcol pinned at $OTEL_VERSION (apt-mark hold)"
-  fi
-
-  # Docs: cp /opt/monad/scripts/otel-config.yaml /etc/otelcol/config.yaml
-  # The bundled config comes from the monad apt package. If monad isn't
-  # installed yet (operator hasn't reached step_monad_install), or used a
-  # split setup, skip the copy and let step_otelcol_enable warn about
-  # the missing config.
-  if [[ -f /opt/monad/scripts/otel-config.yaml ]]; then
-    mkdir -p /etc/otelcol
-    cp /opt/monad/scripts/otel-config.yaml /etc/otelcol/config.yaml
-    ok "Wrote /etc/otelcol/config.yaml (from monad-bundled template)"
-  else
-    warn "/opt/monad/scripts/otel-config.yaml not found — config not seeded"
-    warn "(monad package may not be installed yet; step_otelcol_enable will warn)"
-  fi
-
-  ok "otelcol $OTEL_VERSION installed"
-}
-
-# ===== Step: otelcol enable =====
-# The OTel collector binary is installed by step_otelcol_install above (or by
-# an operator's custom flow). This step enables + starts the systemd unit if
-# everything is in place. We enable+start plain `otelcol` only if:
-#   - the unit exists
-#   - it is not already active
-#   - a custom otelcol-contrib is NOT active (operator may run their own stack)
-#   - it has a config file (skips clean-slate boxes where MF setup hasn't run yet)
-# --with-vdp-otel layers MF push config on top via step_vdp_otel_push.
-step_otelcol_enable() {
-  section "OTel collector (otelcol)"
-
-  if ! systemctl cat otelcol >/dev/null 2>&1; then
-    info "otelcol.service not installed (ships with monad package) — skipping"
-    return 0
-  fi
-
-  if systemctl is-active --quiet otelcol-contrib 2>/dev/null; then
-    info "otelcol-contrib.service active — leaving plain otelcol alone (operator runs custom collector)"
-    return 0
-  fi
-
-  if systemctl is-active --quiet otelcol; then
-    ok "otelcol already active"
-    return 0
-  fi
-
-  if [[ ! -s /etc/otelcol/config.yaml ]]; then
-    warn "otelcol unit exists but /etc/otelcol/config.yaml is empty/missing — not auto-starting"
-    warn "Run with --with-vdp-otel to install the MF push config, or write your own first."
-    return 0
-  fi
-
-  if (( DRY_RUN )); then
-    echo "  ${C_DIM}[dry-run] systemctl enable --now otelcol${C_RESET}"
-    return 0
-  fi
-
-  if ! run "enabling otelcol" systemctl enable --now otelcol; then
-    err "systemctl enable --now otelcol failed — check $LOG_FILE"
-    return 1
-  fi
-  sleep 2
-  if systemctl is-active --quiet otelcol; then
-    ok "otelcol active — local metrics collector running"
-  else
-    err "otelcol failed to start — check: journalctl -u otelcol -n 100"
-    return 1
-  fi
-}
-
-# ===== Step: firewall (UFW) =====
 step_firewall() {
   section "Firewall (UFW)"
 
   if ! command -v ufw >/dev/null; then
     info "Installing ufw…"
-    run "installing ufw" apt-get install -y ufw
+    run "installing ufw" apt-get install -y ufw || return 1
   fi
 
   # Detect SSH port(s) at runtime if not pinned via env. Operators very commonly
@@ -3236,60 +3004,90 @@ step_firewall() {
   if [[ -z "$UFW_SSH_PORT" ]]; then
     UFW_SSH_PORT=$(detect_ssh_ports)
     info "Detected SSH port(s): ${C_BOLD}${UFW_SSH_PORT}${C_RESET}"
-    if [[ "$UFW_SSH_PORT" == "22" ]]; then
-      info "(default — override with UFW_SSH_PORT=\"22 2222 ...\" if your config differs)"
-    fi
   else
     info "SSH port(s) from env: ${C_BOLD}${UFW_SSH_PORT}${C_RESET}"
   fi
 
+  local p status
+  local -a ssh_ports
+  read -r -a ssh_ports <<<"$UFW_SSH_PORT"
+  (( ${#ssh_ports[@]} )) || { err "Cannot detect SSH. Set UFW_SSH_PORT explicitly."; return 1; }
+  for p in "${ssh_ports[@]}"; do
+    [[ $p =~ ^[1-9][0-9]{0,4}$ ]] && (( p <= 65535 )) || { err "Invalid SSH port"; return 1; }
+  done
+  if [[ -n ${SSH_CONNECTION:-} && " ${ssh_ports[*]} " != *" ${SSH_CONNECTION##* } "* ]]; then
+    err "SSH port list excludes this connection. Leaving UFW unchanged."
+    return 1
+  fi
   if (( DRY_RUN )); then
     local p_dry
-    for p_dry in $UFW_SSH_PORT; do
+    for p_dry in "${ssh_ports[@]}"; do
       echo "  ${C_DIM}[dry-run] ufw allow ${p_dry}/tcp${C_RESET}"
     done
     echo "  ${C_DIM}[dry-run] ufw allow ${UFW_P2P_PORT} (tcp+udp), ${UFW_AUTHUDP_PORT}/udp, ${UFW_DIRECTUDP_PORT}/udp on testnet${C_RESET}"
-    echo "  ${C_DIM}[dry-run] ufw deny ${UFW_METRICS_PORT}/tcp${C_RESET}"
+    echo "  ${C_DIM}[dry-run] ufw deny ${UFW_METRICS_PORT}/tcp, 9144/tcp and 9145/tcp${C_RESET}"
     return 0
   fi
 
-  # SSH (avoid lockout!) — allow EVERY detected port, not just the default 22.
-  local p
-  for p in $UFW_SSH_PORT; do
-    ufw allow "${p}/tcp" comment "ssh (port ${p})" >>"$LOG_FILE" 2>&1 || true
-  done
-  # 8000: consensus P2P — both TCP and UDP per docs
-  ufw allow "${UFW_P2P_PORT}/tcp" comment 'monad p2p (tcp)' >>"$LOG_FILE" 2>&1 || true
-  ufw allow "${UFW_P2P_PORT}/udp" comment 'monad p2p (udp/raptorcast)' >>"$LOG_FILE" 2>&1 || true
+  status=$(LC_ALL=C ufw status 2>>"$LOG_FILE") || { err "Cannot inspect UFW"; return 1; }
+  case "${status%%$'\n'*}" in
+    "Status: active"|"Status: inactive") ;;
+    *) err "Unrecognized UFW state"; return 1 ;;
+  esac
+  local newly_enabled=0
+  if [[ $status == "Status: inactive" ]]; then
+    newly_enabled=1
+    # Never broaden an existing SSH allowlist. Refuse ambiguous policies.
+    local before
+    before=$(LC_ALL=C ufw show added 2>>"$LOG_FILE") || return 1
+    if grep -q '^ufw ' <<<"$before"; then
+      err "Existing inactive rules found. Review and enable the firewall manually."
+      return 1
+    fi
+    if ! confirm "Enable UFW with SSH on ${UFW_SSH_PORT}?"; then
+      err "UFW inactive. Stopping before package installation."
+      return 1
+    fi
+    for p in "${ssh_ports[@]}"; do
+      ufw allow "${p}/tcp" comment "ssh (port ${p})" >>"$LOG_FILE" 2>&1 || return 1
+    done
+  fi
+  ufw allow "${UFW_P2P_PORT}/tcp" comment 'monad p2p (tcp)' >>"$LOG_FILE" 2>&1 || return 1
+  ufw allow "${UFW_P2P_PORT}/udp" comment 'monad p2p (udp/raptorcast)' >>"$LOG_FILE" 2>&1 || return 1
   # 8001: Authenticated UDP only
-  ufw allow "${UFW_AUTHUDP_PORT}/udp" comment 'monad authenticated udp' >>"$LOG_FILE" 2>&1 || true
+  ufw allow "${UFW_AUTHUDP_PORT}/udp" comment 'monad authenticated udp' >>"$LOG_FILE" 2>&1 || return 1
   # 8002: direct UDP, for the split-address templates (testnet since Oct 2026; docs open it there).
   if node_toml_split /home/monad/monad-bft/config/node.toml || [[ "$NETWORK" == "testnet" ]]; then
-    ufw allow "${UFW_DIRECTUDP_PORT}/udp" comment 'monad direct udp' >>"$LOG_FILE" 2>&1 || true
+    ufw allow "${UFW_DIRECTUDP_PORT}/udp" comment 'monad direct udp' >>"$LOG_FILE" 2>&1 || return 1
   fi
   # 9143: the client's metrics endpoint. Default-deny already covers it, but the Foundation asks
   # for an explicit block on every node type and both networks, and an explicit rule survives a
   # later `ufw default allow incoming`. The endpoint is unauthenticated and publishes secp_key,
   # peer counts and stake. Loopback is unaffected: ufw accepts `-i lo` before any rule is read,
   # so local readers (monad-doctor, watchdogs, exporters) keep working.
-  ufw deny "${UFW_METRICS_PORT}/tcp" comment 'monad metrics (MF: block from outside)' >>"$LOG_FILE" 2>&1 || true
+  ufw deny "${UFW_METRICS_PORT}/tcp" comment 'monad metrics (MF: block from outside)' >>"$LOG_FILE" 2>&1 || return 1
 
-  if ! ufw status | grep -q "Status: active"; then
-    if confirm "Enable UFW now? (SSH allowed on: ${UFW_SSH_PORT})"; then
-      # Explicit default policies. ufw's first-install defaults are normally
-      # deny-incoming / allow-outgoing, but a previous operator may have
-      # flipped them with `ufw default allow incoming` — we don't want to
-      # `ufw enable` on top of an allow-incoming default.
-      ufw default deny incoming  >>"$LOG_FILE" 2>&1 || true
-      ufw default allow outgoing >>"$LOG_FILE" 2>&1 || true
-      ufw --force enable >>"$LOG_FILE" 2>&1
-      ok "UFW enabled (default deny incoming, SSH allowed on ${UFW_SSH_PORT})"
-    else
-      warn "UFW configured but not enabled — run 'sudo ufw enable' when ready"
-    fi
-  else
-    ok "UFW rules added (SSH allowed on ${UFW_SSH_PORT})"
+  for p in 9144 9145; do
+    ufw deny "$p/tcp" comment 'monad native metrics' >>"$LOG_FILE" 2>&1 || return 1
+  done
+  if [[ $status == "Status: inactive" ]]; then
+    local added
+    added=$(LC_ALL=C ufw show added 2>>"$LOG_FILE") || return 1
+    for p in "${ssh_ports[@]}"; do
+      grep -Eq "^ufw allow $p/tcp( |$)" <<<"$added" || { err "Unconfirmed SSH rule for $p"; return 1; }
+    done
+    ufw default deny incoming >>"$LOG_FILE" 2>&1 || return 1
+    ufw default allow outgoing >>"$LOG_FILE" 2>&1 || return 1
+    ufw --force enable >>"$LOG_FILE" 2>&1 || return 1
   fi
+  status=$(LC_ALL=C ufw status 2>>"$LOG_FILE") || return 1
+  [[ ${status%%$'\n'*} == "Status: active" ]] || { err "UFW still inactive"; return 1; }
+  if (( newly_enabled )); then
+    for p in "${ssh_ports[@]}"; do
+      grep -Eq "^$p/tcp[[:space:]]+ALLOW[[:space:]]" <<<"$status" || { err "Verify SSH rule for $p"; return 1; }
+    done
+  fi
+  ok "UFW active. Verify remote SSH and monitoring access from trusted hosts."
 }
 
 # ===== Step: monitoring (optional) =====
@@ -3301,123 +3099,25 @@ step_monitoring() {
   section "Monitoring (BeeHive monad-grafana)"
 
   if (( DRY_RUN )); then
-    echo "  ${C_DIM}[dry-run] curl -fsSL https://raw.githubusercontent.com/BeeHiveTeam/monad-grafana/main/install.sh | sudo bash${C_RESET}"
+    echo "  ${C_DIM}[dry-run] verify GRAFANA_INSTALL_SHA256 before running the monitoring installer${C_RESET}"
     return 0
   fi
 
-  info "Launching monad-grafana installer…"
-  curl -fsSL https://raw.githubusercontent.com/BeeHiveTeam/monad-grafana/main/install.sh \
-    | bash -s -- --non-interactive
-}
-
-# Per MF email (May 2026): every validator must push OTel metrics to
-# otel-external.monadinfra.com:443 for VDP compliance. MF distributes the setup
-# script via bucket.monadinfra.com with a verified sha256.
-#
-# Pinned sha256 for /tmp/otel-validator-setup.sh that was current as of 2026-05-14.
-# If MF rotates the script, this check will (intentionally) fail — re-fetch the
-# new sha256 from the official email/Discord before relaxing.
-VDP_OTEL_SETUP_URL="${VDP_OTEL_SETUP_URL:-https://bucket.monadinfra.com/tmp/otel-validator-setup.sh}"
-VDP_OTEL_SETUP_SHA256="${VDP_OTEL_SETUP_SHA256:-92cca0add5456db13c792b6e1b484999724b348ebd41a40a73d7f42086f26a23}"
-
-step_vdp_otel_push() {
-  if (( WITH_VDP_OTEL == 0 )); then
-    info "Skipping VDP OTel push setup (use --with-vdp-otel to enable; testnet first!)"
-    return 0
-  fi
-  section "VDP OTel push (Monad Foundation metrics export)"
-
-  # Critical pre-conditions: KEYSTORE_PASSWORD must be in /home/monad/.env
-  # (set by the operator when generating SECP/BLS keys). Without it,
-  # monad-keystore can't recover the SECP pubkey that the MF script needs.
-  if [[ ! -f /home/monad/.env ]] || ! grep -q "^KEYSTORE_PASSWORD=" /home/monad/.env 2>/dev/null; then
-    # If VDP was auto-enabled (testnet default), soft-skip — don't fail the
-    # whole install when keys just aren't placed yet. Operator can re-run
-    # --with-vdp-otel later. If VDP was EXPLICITLY requested, hard-fail
-    # because the operator asked for it.
-    if (( WITH_VDP_OTEL_EXPLICIT == 0 )); then
-      warn "VDP push skipped — no KEYSTORE_PASSWORD in /home/monad/.env (keys not generated yet)"
-      warn "Auto-enabled because --network=testnet. Re-run with --with-vdp-otel after --generate-keys"
-      return 0
-    fi
-    err "/home/monad/.env missing or has no KEYSTORE_PASSWORD — set it after generating keys"
-    err "Re-run with --with-vdp-otel once keys are placed."
+  local installer
+  installer=$(mktemp) || return 1
+  if [[ ! ${GRAFANA_INSTALL_SHA256:-} =~ ^[a-fA-F0-9]{64}$ ]] ||
+     ! curl -fsSL --max-time 60 -o "$installer" https://raw.githubusercontent.com/BeeHiveTeam/monad-grafana/main/install.sh ||
+     ! printf '%s  %s\n' "$GRAFANA_INSTALL_SHA256" "$installer" | sha256sum -c --status -; then
+    err "Monitoring installer unverified. Review GRAFANA_INSTALL_SHA256."
+    rm -f -- "$installer"
     return 1
   fi
-
-  # Bail out cleanly if the operator runs a custom otelcol-contrib (e.g. ours
-  # extended with journald → Loki). The MF script targets plain otelcol and would
-  # write to /etc/otelcol/config.yaml which a contrib service doesn't read,
-  # producing no error but no compliance either.
-  if systemctl is-active --quiet otelcol-contrib 2>/dev/null; then
-    warn "otelcol-contrib.service is active — MF setup script targets plain 'otelcol' and may NOT work on contrib setups"
-    warn "Refer to https://github.com/BeeHiveTeam/monad-tools/blob/main/docs/vdp-otel-push.md"
-    warn "Skipping --with-vdp-otel auto-apply. Apply the equivalent manually (see wiki) and re-check with monad-doctor."
-    return 0
-  fi
-
-  if (( DRY_RUN )); then
-    echo "  ${C_DIM}[dry-run] curl -fsSL -o /tmp/otel-validator-setup.sh $VDP_OTEL_SETUP_URL${C_RESET}"
-    echo "  ${C_DIM}[dry-run] sha256sum -c against $VDP_OTEL_SETUP_SHA256${C_RESET}"
-    echo "  ${C_DIM}[dry-run] sudo bash /tmp/otel-validator-setup.sh${C_RESET}"
-    return 0
-  fi
-
-  info "Downloading MF VDP setup script…"
-  curl -fsSL -o /tmp/otel-validator-setup.sh "$VDP_OTEL_SETUP_URL" \
-    || { err "Failed to download $VDP_OTEL_SETUP_URL"; return 1; }
-
-  info "Verifying sha256…"
-  if ! echo "$VDP_OTEL_SETUP_SHA256  /tmp/otel-validator-setup.sh" | sha256sum -c; then
-    err "SHA-256 mismatch — MF may have rotated the script."
-    err "Verify the new sha256 from MF email/Discord and update VDP_OTEL_SETUP_SHA256."
-    return 1
-  fi
-
-  # MF script's final step verifies that 'secp_key' label appears in
-  # localhost:8889/metrics. That requires monad-bft to be running AND to
-  # have completed at least one Prometheus scrape into otelcol. If we
-  # arrive here right after step_start_services, monad-bft is up but
-  # may not have produced metrics yet. Wait up to 30s for monad_* metrics
-  # to appear; only then invoke the MF script.
-  if systemctl is-active --quiet monad-bft 2>/dev/null; then
-    info "Waiting for monad-bft to emit Prometheus metrics on :8889…"
-    local waited=0
-    while (( waited < 30 )); do
-      if curl -sf --max-time 2 http://localhost:8889/metrics 2>/dev/null \
-           | grep -q '^monad_'; then
-        info "monad_* metrics flowing (after ${waited}s wait)"
-        break
-      fi
-      sleep 2; waited=$((waited+2))
-    done
-    if (( waited >= 30 )); then
-      warn "No monad_* metrics on :8889 after 30s — MF script verify will likely fail."
-      warn "MF setup itself (config + restart) will still apply; re-run --with-vdp-otel after node syncs."
-    fi
-  else
-    warn "monad-bft is NOT active — MF script verify will fail."
-    warn "Start services first: sudo systemctl start monad-bft monad-execution monad-rpc"
-    warn "Then re-run with --with-vdp-otel."
-  fi
-
-  info "Running MF VDP setup (idempotent on re-runs)…"
-  if ! bash /tmp/otel-validator-setup.sh; then
-    # MF script may exit non-zero on its own verify step even when the
-    # config write + restart succeeded. Treat as soft-fail: config IS in
-    # place, operator can re-run --with-vdp-otel once monad-bft is syncing
-    # and emitting metrics, and the script's verify will pass then.
-    warn "MF script returned non-zero (likely the secp_key verify step)."
-    warn "The config + otelcol restart still applied — re-check after node sync:"
-    warn "  curl -s http://localhost:8889/metrics | grep secp_key"
-    warn "  ss -tnp | grep \":443\"   # → connections to otel-external.monadinfra.com"
-    warn "Or re-run: sudo ./monad-validator-setup --network=testnet --skip-preflight --with-vdp-otel"
-    return 0   # don't fail the install — config likely OK, only verify failed
-  fi
-  ok "MF VDP setup completed — metrics push to MF is active"
+  local rc=0
+  bash "$installer" --non-interactive || rc=$?
+  rm -f -- "$installer"
+  return "$rc"
 }
 
-# ===== Step: report =====
 step_report() {
   section "Post-install report"
 
@@ -3433,6 +3133,7 @@ step_report() {
   "host": "$(hostname)",
   "kernel": "$(uname -r)",
   "os": "$(. /etc/os-release; echo "$PRETTY_NAME")",
+  "monad_services_version": "$(dpkg-query -W -f='${Version}' monad-services 2>/dev/null || echo "not-installed")",
   "monad_version": "$(dpkg-query -W -f='${Version}' monad 2>/dev/null || echo "not-installed")",
   "tuning": {
     "sysctl_conf": "/etc/sysctl.d/90-monad-network-buffer.conf (package-owned; this script no longer writes 99-monad-validator.conf)",
@@ -3528,7 +3229,7 @@ $(if [[ "$NETWORK" == "testnet" ]]; then echo "     Or:   testnet staking dApp (
        - 98% uptime minimum (3 weekly violations in 3 months → removal)
        - KYC/KYB completed
        - commission cap ≤ 10% (currently 15% transitional)
-       - allow Foundation access to node metrics (--with-vdp-otel sets this up)
+       - allow Foundation access to node metrics (verify the source allowlist before the deny rule)
        - no external RPC, no LST/LRT building
      Then: apply via form at docs.monad.xyz/node-ops/validator-delegation-program
      Tiers grant 25M–90M MON delegation.
@@ -3542,7 +3243,7 @@ $(if [[ "$NETWORK" == "testnet" ]]; then echo "     Or:   testnet staking dApp (
   ${C_BOLD}6) Long-term operational hygiene${C_RESET}:
      - Monitor sync.gap / vote_delay (BeeHive monad-grafana stack)
      - chrony offset < 1ms (already configured)
-     - apt-mark hold monad — bumps only during planned maintenance
+     - apt-mark hold monad monad-services — bumps only during planned maintenance
      - Backup KEYSTORE_PASSWORD + /home/monad/monad-bft/config/id-{secp,bls}
 EOF
   else
@@ -3657,14 +3358,14 @@ do_uninstall_deep() {
   warn "  - the monad system user + /home/monad"
   warn "  - validator keys under /home/monad"
   warn ""
-  warn "  - otelcol if installed. Backups in /opt/monad/backup are preserved."
+  warn "  - monad-services if installed. Existing collectors are left alone."
   if ! confirm_destructive "Wipe the monad install?"; then
     info "Aborted."
     exit 0
   fi
 
   # Stop services first — if monad-bft is running, files are locked / busy
-  for s in monad-rpc monad-bft monad-execution monad-cruft.timer monad-mpt otelcol; do
+  for s in monad-rpc monad-bft monad-execution monad-cruft.timer monad-mpt; do
     if systemctl is-active --quiet "$s" 2>/dev/null; then
       run "stopping $s" systemctl stop "$s" || return 1
     fi
@@ -3673,16 +3374,15 @@ do_uninstall_deep() {
     fi
   done
 
-  # Apt purge BEFORE userdel — see comment above the function.
+  # Remove the split RPC package first. Never purge unrelated collectors.
+  if dpkg -l monad-services 2>/dev/null | grep -qE '^.i  monad-services '; then
+    run "unhold monad-services" apt-mark unhold monad-services || return 1
+    run "purge monad-services" apt-get purge -y monad-services || return 1
+  fi
   if dpkg -l monad 2>/dev/null | grep -qE '^.i  monad'; then
     run "apt-mark unhold monad" apt-mark unhold monad || true
     run "apt purge monad" apt-get purge -y monad || { err "Monad purge failed; preserving its user and home."; return 1; }
   fi
-  if dpkg -l otelcol 2>/dev/null | grep -qE '^.i  otelcol'; then
-    run "apt-mark unhold otelcol" apt-mark unhold otelcol || true
-    run "apt purge otelcol" apt-get purge -y otelcol || true
-  fi
-
   # NOW it's safe to remove the user — postrm ran while user still existed.
   if id monad >/dev/null 2>&1; then
     run "removing monad user + home" userdel -r monad || warn "userdel -r monad failed; remove /home/monad manually if needed"
@@ -3722,21 +3422,21 @@ EOF
   echo "${C_RESET}"
 
   cat <<EOF
-${C_BOLD}This script will install a Monad node end-to-end (25 steps, ~5–10 min):${C_RESET}
+${C_BOLD}Monad node setup (fresh or stopped node only):${C_RESET}
 
   ${C_BLUE}①${C_RESET} Verify hardware/OS (monad-doctor preflight)
   ${C_BLUE}②${C_RESET} Install OS packages (curl, gnupg, ufw, parted, python3, …)
   ${C_BLUE}③${C_RESET} Create 'monad' user + /home/monad/monad-bft directory tree
   ${C_BLUE}④${C_RESET} Partition a free NVMe disk for /dev/triedb ${C_YELLOW}(destructive — asks first)${C_RESET}
-  ${C_BLUE}⑤${C_RESET} Tune ulimits, IO scheduler (mq-deadline)
+  ${C_BLUE}⑤${C_RESET} Tune ulimits, optional runtime scheduler for the selected disk
   ${C_BLUE}⑥${C_RESET} Foundation CVE mitigation (algif_aead blacklist) + chrony (NTP)
-  ${C_BLUE}⑦${C_RESET} Add Monad apt repo + install + hold the 'monad' package
-  ${C_BLUE}⑧${C_RESET} Run one-shot triedb format (systemctl start monad-mpt)
+  ${C_BLUE}⑦${C_RESET} Add Monad apt repo + install + hold monad and monad-services
+  ${C_BLUE}⑧${C_RESET} Initialize only a newly created TrieDB partition
   ${C_BLUE}⑨${C_RESET} Download .env + node.toml from Monad Foundation bucket ${C_BOLD}(full-node template by default)${C_RESET}
   ${C_BLUE}⑩${C_RESET} ${C_BOLD}Ask you for: beneficiary address (0x…) + node name${C_RESET}
   ${C_BLUE}⑪${C_RESET} Generate validator keys (SECP + BLS) — ${C_BOLD}saves password to /opt/monad/backup${C_RESET}
   ${C_BLUE}⑫${C_RESET} Sign Auth UDP name-record + inject into node.toml
-  ${C_BLUE}⑬${C_RESET} Install + enable otelcol (metrics collector)
+  ${C_BLUE}⑬${C_RESET} Native metrics (no collector required)
   ${C_BLUE}⑭${C_RESET} Configure UFW firewall + iptables UDP-DDoS filter
   ${C_BLUE}⑮${C_RESET} ${C_BOLD}Snapshot restore (per docs hard-reset, default ON)${C_RESET} — testnet < 5 min, mainnet 1-5 min
   ${C_BLUE}⑯${C_RESET} ${C_BOLD}Ask you: start services now? (FINAL — goes live on the network)${C_RESET}
@@ -3750,8 +3450,23 @@ EOF
   (( DRY_RUN )) && warn "DRY-RUN MODE: no changes will be made"
   echo
 
+  if (( ! DRY_RUN )); then
+    local unit state
+    for unit in monad-bft monad-execution monad-rpc monad-mpt; do
+      state=$(systemctl show "$unit" -p ActiveState --value) || return 1
+      case "$state" in
+        inactive|failed) ;;
+        *) err "Setup requires a stopped node. $unit state is $state. No automatic stop."; return 1 ;;
+      esac
+    done
+  fi
+
   # Ask early so the rest of the run can show consistent banner.
   choose_network
+
+  if [[ -f /home/monad/monad-bft/config/node.toml ]]; then
+    validate_node_config /home/monad/monad-bft/config/node.toml || return 1
+  fi
 
   # One-shot legacy cleanup: prior versions of this script wrote
   # /etc/sysctl.d/99-monad-validator.conf with rmem_max=16MB, silently
@@ -3766,39 +3481,38 @@ EOF
 
   local failed=()
   step_preflight       || return 1
+  if (( WITH_MONITORING && ! DRY_RUN )) && [[ ! ${GRAFANA_INSTALL_SHA256:-} =~ ^[a-fA-F0-9]{64}$ ]]; then
+    err "Specify the reviewed GRAFANA_INSTALL_SHA256."
+    return 1
+  fi
   step_dependencies    || return 1
+  python3 -I -c "import tomllib" || { err "Python 3.11+ required"; return 1; }
   step_monad_user      || return 1
-  step_triedb_partition || return 1
   step_ulimits               || failed+=("ulimits")
-  step_io_scheduler          || failed+=("io-scheduler")
-  step_triedb_symlink        || return 1
   step_cve_mitigation        || failed+=("cve-mitigation")
   step_chrony                || failed+=("chrony")
   step_monad_install || { err "Stopping before TrieDB initialization: package setup failed."; return 1; }
-  local triedb_ready=1
-  step_triedb_format || { failed+=("triedb-format"); triedb_ready=0; }
   step_config_files || return 1
+  if (( WITH_SNAPSHOT_RESTORE && ! DRY_RUN )) && [[ ! -L /dev/triedb && ! ${SNAPSHOT_HELPER_SHA256:-} =~ ^[a-fA-F0-9]{64}$ ]]; then
+    err "Review and pin SNAPSHOT_HELPER_SHA256 before preparing a fresh disk."
+    return 1
+  fi
+  step_triedb_partition || return 1
+  step_triedb_symlink || return 1
+  step_io_scheduler || return 1
+  step_triedb_format || return 1
   step_node_toml_customize || return 1
   step_generate_keys || return 1
   step_sign_name_record || return 1
   step_cruft_timer           || failed+=("cruft-timer")
-  step_otelcol_install       || failed+=("otelcol-install")
-  step_otelcol_enable        || failed+=("otelcol-enable")
-  step_firewall              || failed+=("firewall")
   step_iptables_ddos         || failed+=("iptables-ddos")
   step_monitoring            || failed+=("monitoring")
-  if (( triedb_ready )) && step_snapshot_restore; then
+  if step_snapshot_restore; then
     step_start_services || failed+=("start-services")
   else
     failed+=("snapshot-restore")
     warn "Skipping service startup after a failed snapshot restore."
   fi
-  # VDP OTel push MUST come AFTER services start — the MF setup script's
-  # verify step (`secp_key not found in metrics`) reads localhost:8889/metrics,
-  # which is empty until monad-bft is running AND has emitted at least one
-  # metrics scrape to otelcol. Running this BEFORE start-services guaranteed
-  # the verify to fail with no secp_key in the (empty) metrics stream.
-  step_vdp_otel_push         || failed+=("vdp-otel-push")
   step_report
 
   if (( ${#failed[@]} > 0 )); then
@@ -3812,6 +3526,10 @@ EOF
     exit 1
   fi
 
+  if (( DRY_RUN )); then
+    info "Dry run complete. No installation or service readiness verified."
+    return 0
+  fi
   print_next_steps
 }
 

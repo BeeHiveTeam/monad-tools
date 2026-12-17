@@ -1,0 +1,90 @@
+#!/usr/bin/env -S python3 -I
+"""Operator commands. All inspection commands work without changing the host."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+from ops import observe
+from ops.common import SERVICES, CHAINS, quantity, require, run
+from ops.upgrade import upgrade
+
+
+def recovery(args):
+    if args.run_full_node:
+        require(args.confirm == "full-node", "explicit full-node confirmation required")
+        # Force the conservative gate and require the local role checker.
+        require(run("/usr/local/bin/monad-node-role") == "full-node", "role not confirmed")
+        env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+               "NODE_MODE": "fullnode"}
+        return subprocess.run(["bash", str(ROOT / "watchdog/monad-watchdog")], env=env).returncode
+    states = {u: run("systemctl", "show", u, "-p", "ActiveState", "--value") for u in SERVICES}
+    result = {"services": states, "local_height": None, "reference_height": None,
+              "action": "inspect manually", "snapshot_automatic": False}
+    try:
+        chain = quantity("eth_chainId")
+        net = next(n for n, c in CHAINS.items() if c == chain)
+        url = "https://" + ("testnet-" if net == "testnet" else "") + "rpc.monad.xyz"
+        result["local_height"] = quantity("eth_blockNumber")
+        require(quantity("eth_chainId", url) == chain, "inconsistent chain")
+        result["reference_height"] = quantity("eth_blockNumber", url)
+        result["reference_minus_local"] = result["reference_height"] - result["local_height"]
+        if all(s == "active" for s in states.values()) and abs(result["reference_minus_local"]) <= 10:
+            result["action"] = "near tip, observe"
+    except (OSError, ValueError, StopIteration, KeyError):
+        result["comparison"] = "unknown"
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for cmd in ("install", "doctor"):
+        sub.add_parser(cmd, help="delegate to the existing command (use --help)")
+    for cmd in ("network", "performance"):
+        p = sub.add_parser(cmd)
+        p.add_argument("--minutes", type=int, choices=(5, 15, 30, 60, 120, 360, 720, 1440), default=15)
+        p.set_defaults(func=observe.analyze)
+    p = sub.add_parser("vdp")
+    p.add_argument("--validator", type=int, required=True)
+    p.add_argument("--network", choices=(*CHAINS, "auto"), default="auto")
+    p.set_defaults(func=observe.vdp)
+    sub.add_parser("security").set_defaults(func=observe.security)
+    p = sub.add_parser("recovery")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--check", action="store_true")
+    g.add_argument("--run-full-node", action="store_true")
+    p.add_argument("--confirm")
+    p.set_defaults(func=recovery)
+    p = sub.add_parser("upgrade")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--check", action="store_true")
+    g.add_argument("--apply", action="store_true")
+    g.add_argument("--rollback", metavar="RUN_ID")
+    p.add_argument("--network", choices=(*CHAINS, "auto"), default="auto")
+    p.add_argument("--confirm")
+    p.add_argument("--approved")
+    p.set_defaults(func=upgrade)
+    if sys.argv[1:2] in (["install"], ["doctor"]):
+        script = "validator-setup/monad-validator-setup" if sys.argv[1] == "install" else "doctor/monad-doctor"
+        argv = sys.argv[2:] or (["--help"] if sys.argv[1] == "install" else ["--quick"])
+        return subprocess.run(["bash", str(ROOT / script), *argv]).returncode
+    args = parser.parse_args()
+    result = args.func(args)
+    if isinstance(result, int):
+        return result
+    print(json.dumps(result, indent=2, allow_nan=False))
+    return 1 if result.get("blockers") else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration, subprocess.SubprocessError) as exc:
+        message = str(exc) if type(exc) is ValueError else "source or operation unavailable"
+        print(json.dumps({"error": message, "status": "unknown"}), file=sys.stderr)
+        sys.exit(2)

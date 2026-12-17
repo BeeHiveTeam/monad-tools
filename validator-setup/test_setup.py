@@ -65,10 +65,11 @@ gpg() {
   # The fixture is the machine-readable output of gpg, not an active key.
   if [[ $* == *--show-keys* ]]; then cat "${!#}"; else cp "${!#}" "$4"; fi
 }
+WITH_MONITORING=0
+SNAPSHOT_HELPER_SHA256=$(sha256sum "$FIXTURE/download" | cut -d' ' -f1)
 NETWORK=testnet WITH_SNAPSHOT_RESTORE=1 WITH_SNAPSHOT_RESTORE_EXPLICIT=0
 DRY_RUN=0 LEDGER_SUSPECT=0 MF_BUCKET=mock MPT_PROBE_TIMEOUT=1
 PROBE_RC=0 DOWNLOAD_RC=0 TRUNCATE_RC=0 APPROVE=0
-MONAD_APT_KEY_FINGERPRINT=7C42CFAB84ABB23B5040082CDE2DABCA749E2B10
 MONAD_APT_KEYRING=$FIXTURE/archive.gpg MONAD_APT_KEY_URL=mock
 """
 
@@ -104,7 +105,7 @@ class InstallerTest(unittest.TestCase):
         self.write("download", '#!/bin/bash\necho "import $*" >> "$FIXTURE/events"\n')
         self.write("probe", EMPTY)
         self.write("archive.gpg", "old")
-        for unit in ["monad-bft", "monad-execution", "monad-rpc"]:
+        for unit in ["monad-bft", "monad-execution", "monad-rpc", "monad-mpt"]:
             self.write(unit, "inactive")
 
     def path(self, name):
@@ -121,18 +122,44 @@ class InstallerTest(unittest.TestCase):
         functions = []
         for name in ["triedb_reports_empty", "step_snapshot_restore", "step_triedb_format",
                      "archive_key_matches", "install_archive_key", "step_monad_install", "do_uninstall", "do_uninstall_deep",
-                     "step_cve_mitigation", "do_install"]:
+                     "step_cve_mitigation", "do_install", "step_config_files",
+                     "step_firewall", "install_with_rpc_guard", "step_io_scheduler", "install_node_template",
+                     "validate_node_config", "networks_json_field", "step_start_services"]:
             match = re.search(rf"^{name}\(\) [({{]\n.*?^[)}}]$", SOURCE, re.M | re.S)
             if match:
                 functions.append(match.group())
         body = "\n".join(functions).replace("/dev/triedb", str(self.path("triedb")))
         body = body.replace("/home/monad/monad-bft/ledger", str(self.path("ledger")))
         body = body.replace("/etc/", str(self.path("etc")) + "/")
+        body = body.replace("/home/monad", str(self.path("home")))
+        body = body.replace("/run/systemd", str(self.path("systemd")))
+        body = body.replace("/sys/block", str(self.path("sys-block")))
         result = subprocess.run(["bash", "-c", "\n".join((MOCKS, body, setup, entry))],
                                 env={"FIXTURE": str(self.root), "TMPDIR": str(self.root),
+                                     "MONAD_APT_KEY_FINGERPRINT": FPR,
                                      "PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=6)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return self.path("events").read_text().splitlines()
+
+    def test_key_verification_has_a_private_home(self):
+        self.write("archive.gpg", key(FPR))
+        self.execute('archive_key_matches "$MONAD_APT_KEYRING"', r"""
+gpg() {
+  [[ $3 == --homedir && -d $4 && $(stat -c %a "$4") == 700 ]] || return 1
+  printf '%s' "$4" > "$FIXTURE/home-used"
+  cat "${!#}"
+}
+""")
+        self.assertFalse(Path(self.path("home-used").read_text()).exists())
+
+    def test_no_start_and_dry_run_never_probe_uninstalled_services(self):
+        for dry, start, rc in [(0, 0, 0), (1, 1, 0), (0, 1, 1)]:
+            events = self.execute("step_start_services", f"""
+NON_INTERACTIVE=1 DRY_RUN={dry} WITH_START_SERVICES={start}
+systemctl() {{ record "$1"; return 1; }}
+mip8_guard_blocks_start() {{ return 1; }}
+""", expected=rc)
+            self.assertEqual(events, ["is-active", "cat", "cat", "cat"] if rc else [])
 
     def test_active_default_never_stops_or_probes(self):
         self.active()
@@ -175,21 +202,191 @@ class InstallerTest(unittest.TestCase):
 
     def test_new_package_uses_network_target_or_explicit_pin(self):
         for net in ("testnet", "mainnet"):
-            for pin, target, expected in [("", "", 1), ("", "0.16.7", 0), ("0.16.6", "", 0)]:
-                with self.subTest(net=net, pin=pin, target=target):
+            for pin, rpc, manifest, expected in [
+                ("", "", "{}", 1),
+                ("", "", '{"monad_version":"0.17.1"}', 1),
+                ("", "", '{"monad_version":"0.17.1","monad_services_version":"0.1.1"}', 0),
+                ("0.17.1", "", "{}", 1),
+                ("0.17.1", "0.1.1", "{}", 0),
+                ("0.17.1", "bad", "{}", 1),
+            ]:
+                with self.subTest(net=net, pin=pin, rpc=rpc, manifest=manifest):
                     self.write("events", "")
                     setup = """
                     dpkg() { return 1; }
-                    monad_network_target() { record manifest; echo "$TARGET"; }
+                    curl() { record manifest; echo "$MANIFEST"; }
                     info() { record "$*"; }
+                    step_firewall() { record firewall; }
                     apt-cache() { record wrong-source; }
                     DRY_RUN=1 C_DIM='' C_RESET='' MONAD_APT_REPO=mock
-                    """ + f"\nNETWORK={net} MONAD_PKG_VERSION='{pin}' TARGET='{target}'"
+                    """ + f"\nNETWORK={net} MONAD_PKG_VERSION='{pin}' MONAD_SERVICES_VERSION='{rpc}'"
+                    setup += "\nMANIFEST='{" + f'"{net}":{manifest}' + "}'"
                     events = self.execute("step_monad_install", setup, expected)
-                    self.assertEqual("manifest" in events, not pin)
+                    self.assertEqual(events.count("manifest"), int(not pin))
                     self.assertNotIn("wrong-source", events)
+                    self.assertEqual("firewall" in events, not expected)
                     if not expected:
-                        self.assertIn(f"Package target for {net}: monad={pin or target}", events)
+                        self.assertIn(f"Package target for {net}: monad=0.17.1", events)
+                        self.assertIn(f"Package target for {net}: monad-services=0.1.1", events)
+
+    def test_no_package_drift(self):
+        setup = """
+        MONAD_PKG_VERSION=0.17.1 MONAD_SERVICES_VERSION=0.1.1
+        dpkg() { echo "hi  $2 0"; }
+        dpkg-query() { if [[ ${!#} == monad ]]; then echo "$CORE"; else echo "$RPC"; fi; }
+        apt-mark() { record "$*"; }
+        step_firewall() { record firewall; }
+        apt-get() { record unexpected; return 1; }
+        """
+        for core, rpc in [("0.16.7","0.1.1"), ("0.17.2","0.1.1"), ("0.17.1","0.1.0")]:
+            self.assertEqual(self.execute("step_monad_install", setup+f"\nCORE={core} RPC={rpc}", 1), [])
+        self.assertEqual(self.execute("step_monad_install", setup+"\nCORE=0.17.1 RPC=0.1.1"),
+                         ["firewall", "hold monad monad-services"])
+
+    def test_guard_scope_and_cleanup(self):
+        for rc in (0, 1):
+            self.write("events", "")
+            events = self.execute("install_with_rpc_guard monad-services=0.1.1", """
+              systemctl() {
+                if [[ $1 == show ]]; then echo inactive; else record "$*"; fi
+              }
+              apt-get() {
+                grep -q ConditionPathExists "$FIXTURE"/systemd/system/monad-rpc.service.d/*.conf || return 9
+                record "$*"
+                return "$RC"
+              }
+            """ + f"\nRC={rc}", rc)
+            self.assertEqual(events, ["daemon-reload", "install --no-remove -y monad-services=0.1.1", "daemon-reload"])
+            self.assertFalse(list(self.path("systemd").rglob("*.conf")))
+
+    def test_pkg_cannot_opt_new_rpc_into_boot(self):
+        for initial, expected in [("", ["disable monad-rpc"]), ("disabled", ["disable monad-rpc"]), ("enabled", [])]:
+            self.write("events", "")
+            self.write("autostart", initial)
+            events = self.execute("install_with_rpc_guard monad-services=0.1.1", """
+              systemctl() {
+                case "$1" in
+                  daemon-reload) return 0 ;;
+                  disable) record "$*"; echo disabled > "$FIXTURE/autostart" ;;
+                  show) if [[ $4 == ActiveState ]]; then echo inactive; else cat "$FIXTURE/autostart"; fi ;;
+                  *) return 1 ;;
+                esac
+              }
+              apt-get() { echo enabled > "$FIXTURE/autostart"; }
+            """)
+            self.assertEqual(events, expected)
+
+    def test_existing_device_is_never_formatted(self):
+        for rc in (0, 1, 124):
+            self.write("events", "")
+            events = self.execute("step_triedb_format", f"PROBE_RC={rc}", int(rc != 0))
+            self.assertEqual(events, ["probe"])
+
+    def test_only_new_matching_disk_can_be_initialized(self):
+        for uuid in ["different", "expected"]:
+            events = self.execute("step_triedb_format",
+                                  "NEW_TRIEDB_UUID=expected\nlsblk() { echo "+uuid+"; }",
+                                  int(uuid != "expected"))
+            self.assertEqual(events, ["start monad-mpt", "probe"] if uuid == "expected" else [])
+
+    def test_skipped_oneshot_cannot_report_success(self):
+        events = self.execute("step_triedb_format", """
+            NEW_TRIEDB_UUID=expected
+            lsblk() { echo expected; }
+            PROBE_RC=1
+        """, expected=1)
+        self.assertEqual(events, ["start monad-mpt", "probe"])
+
+    def test_no_scheduler_guess(self):
+        self.assertEqual(self.execute("step_io_scheduler", 'TRIEDB_DEV=""\nlsblk() { record unexpected; }'), [])
+        self.assertEqual(self.execute("step_io_scheduler", "TRIEDB_DEV=nvme1n1\nlsblk() { echo nvme2n1; }", 1), [])
+
+    def test_ufw_command_failure_stops_enable(self):
+        setup = """
+          node_toml_split() { return 1; }
+          LOG_FILE=/dev/null C_BOLD='' C_RESET='' UFW_SSH_PORT='2222'
+          UFW_P2P_PORT=8000 UFW_DIRECTUDP_PORT=8002 UFW_AUTHUDP_PORT=8001 UFW_METRICS_PORT=9143
+          APPROVE=1
+          ok() { record success; }
+          ufw() {
+            record "$*"
+            [[ "$*" != "$FAIL"* ]] || return 1
+            case "$1" in
+              status) if [[ -e $FIXTURE/enabled ]]; then
+                printf 'Status: active\\n2222/tcp ALLOW Anywhere\\n'
+              else echo 'Status: inactive'; fi ;;
+              show) if [[ -e $FIXTURE/added ]]; then echo "ufw allow 2222/tcp"; fi ;;
+              allow) touch "$FIXTURE/added" ;;
+              --force) touch "$FIXTURE/enabled" ;;
+            esac
+          }
+        """
+        for fail in ["", "status", "allow 2222", "allow 8000", "deny 9144", "show added",
+                     "default deny", "default allow", "--force", "never"]:
+            self.write("events", "")
+            self.path("added").unlink(missing_ok=True)
+            events = self.execute("step_firewall", setup+f"\nFAIL='{fail}'", int(fail != "never"))
+            self.assertEqual("success" in events, fail == "never")
+            self.assertEqual("--force enable" in events, fail in ("--force", "never"))
+        self.write("events", "")
+        self.assertEqual(self.execute("step_firewall", setup+"\nSSH_CONNECTION='client 42 server 9922'", 1), [])
+
+    def test_existing_ssh_policy_is_never_widened(self):
+        setup = """
+          LOG_FILE=/dev/null C_BOLD='' C_RESET='' UFW_SSH_PORT=2222
+          UFW_P2P_PORT=8000 UFW_DIRECTUDP_PORT=8002 UFW_AUTHUDP_PORT=8001 UFW_METRICS_PORT=9143
+          node_toml_split() { return 1; }
+          ufw() {
+            case "$1" in
+              status) echo "Status: $STATE" ;;
+              show) echo "ufw allow from trusted to any port 2222" ;;
+              *) record "$*" ;;
+            esac
+          }
+        """
+        self.assertEqual(self.execute("step_firewall", setup+"\nSTATE=inactive", 1), [])
+        events = self.execute("step_firewall", setup+"\nSTATE=active")
+        self.assertFalse(any("2222" in event or "enable" in event for event in events))
+
+    def test_running_node_stops_entire_install(self):
+        self.active()
+        setup = """
+          C_BOLD='' C_PURPLE='' C_BLUE='' C_YELLOW='' C_RESET='' LOG_FILE=fixture
+          choose_network() { record network; }
+          step_preflight() { record preflight; return 1; }
+        """
+        self.assertEqual(self.execute("do_install", setup, 1), [])
+
+    def test_template_validation_and_busy_node(self):
+        config = self.path("home/monad-bft/config/node.toml")
+        config.parent.mkdir(parents=True)
+        self.path("home/.env").write_text("REMOTE_VALIDATORS_URL=x\nREMOTE_FORKPOINT_URL=x\n")
+        old = 'network_name="testnet"\n[peer_discovery]\nmax_num_peers=450\n'
+        new = old.replace("450", "250")
+        config.write_text(old)
+        setup = """
+          APPROVE=1 NODE_TYPE=validator NODE_TYPE_EXPLICIT=1 TS=1
+          chown() { :; }
+          backup_file() { cp "$1" "$FIXTURE/saved"; }
+        """
+        for service, content in [("inactive", "partial ["), ("active", new),
+                                 ("inactive", new.replace("testnet", "mainnet")),
+                                 ("activating", new), ("inactive", old)]:
+            self.write("events", "")
+            self.write("monad-bft", service)
+            self.write("download", content)
+            events = self.execute("step_config_files", setup, 1)
+            self.assertFalse(any(e.startswith("stop") for e in events))
+            self.assertEqual(config.read_text(), old)
+            self.assertFalse(list(config.parent.glob("*.new.*")))
+        self.write("download", new)
+        self.execute("step_config_files", setup)
+        self.assertEqual(self.path("saved").read_text(), old)
+        self.assertEqual(config.read_text(), new)
+        obsolete = new + "deterministic_raptorcast_rollout = true\n"
+        config.write_text(obsolete)
+        self.execute("step_config_files", setup, 1)
+        self.assertEqual(config.read_text(), obsolete)
 
     def test_extended_or_unreadable_device_does_not_import(self):
         self.write("probe", "FATAL Storage pool source has not been initialised")
@@ -200,6 +397,30 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(self.execute("step_snapshot_restore",
                                       "WITH_SNAPSHOT_RESTORE_EXPLICIT=1 APPROVE=1 DOWNLOAD_RC=22", 1),
                          ["overwrite", "download"])
+
+    def test_changed_digest_never_imports(self):
+        self.active()
+        events=self.execute("step_snapshot_restore", "WITH_SNAPSHOT_RESTORE_EXPLICIT=1 APPROVE=1 SNAPSHOT_HELPER_SHA256=bad", 1)
+        self.assertEqual(events, ["overwrite", "download"])
+
+    def test_fresh_and_repeat_templates(self):
+        config = self.path("home/monad-bft/config/node.toml")
+        config.parent.mkdir(parents=True)
+        self.path("home/.env").write_text("REMOTE_VALIDATORS_URL=x\nREMOTE_FORKPOINT_URL=x\n")
+        for network, full, validator in [("testnet",450,250),("mainnet",600,350)]:
+            for role, peers in [("full",full),("validator",validator)]:
+                with self.subTest(network=network, role=role):
+                    config.unlink(missing_ok=True)
+                    self.write("events","")
+                    content = f'network_name="{network}"\n[peer_discovery]\nmax_num_peers={peers}\n'
+                    self.write("download",content)
+                    setup = f"NETWORK={network} NODE_TYPE={role} NODE_TYPE_EXPLICIT=1\nchown() {{ :; }}"
+                    self.execute("step_config_files",setup)
+                    self.assertEqual(config.read_text(),content)
+                    config.write_text(content+"# local edits\n")
+                    self.write("events","")
+                    self.assertEqual(self.execute("step_config_files",setup),[])
+                    self.assertTrue(config.read_text().endswith("# local edits\n"))
 
     def test_invalid_helper_precedes_stop(self):
         self.active()

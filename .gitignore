@@ -1,17 +1,25 @@
-# Logs
+# Local data and generated files
 *.log
 /tmp/
-
-# Editor
 .vscode/
 .idea/
 *.swp
 *.swo
 *~
-
-# OS
 .DS_Store
-Thumbs.db
-
-# Local installer state
 *.bak.*
+__pycache__/
+*.pyc
+.env
+*.deb
+Thumbs.db
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+id-secp
+id-bls
+id_ed25519
+id_rsa

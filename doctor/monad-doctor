@@ -537,8 +537,8 @@ check_disks() {
       if [[ "$sched" == "mq-deadline" ]]; then
         emit hardware "disk.sched.$dev" PASS "triedb device on mq-deadline ✓"
       else
-        emit hardware "disk.sched.$dev" FAIL "triedb device $dev on '$sched' — must be mq-deadline" \
-             $'Quick fix:   echo mq-deadline | sudo tee /sys/block/'"$dev"$'/queue/scheduler\nPersist:     validator-setup writes /etc/udev/rules.d/60-monad-triedb-scheduler.rules\n             (otherwise scheduler resets to "none" on reboot).\nVerify:      cat /sys/block/'"$dev"$'/queue/scheduler   # → [mq-deadline]\nWhy:         mq-deadline batches writes and prioritizes reads — critical for triedb\n             mixed-workload tail latency.'
+        emit hardware "disk.sched.$dev" WARN "TrieDB device $dev uses '$sched'. Check latency before tuning." \
+             "The scheduler is a tuning choice. Do not change other disks."
       fi
     fi
   done <<<"$topo"
@@ -1048,7 +1048,9 @@ check_ports_free() {
     # Try to identify the listening process (-p needs root)
     who=$(ss "${ss_flag}p" 2>/dev/null | awk -v p=":${port}" '$4 ~ (p"$") {print; exit}' \
           | grep -oE 'users:\(\("[^"]+"' | grep -oE '"[^"]+"' | tr -d '"' | head -1)
-    if [[ "$who" =~ ^monad ]]; then
+    if [[ -z "$who" ]]; then
+      emit network "net.port.$spec" SKIP "Port $port/$proto in use. Owner not visible, check with privileged ss."
+    elif [[ "$who" =~ ^monad ]]; then
       emit network "net.port.$spec" PASS "port ${port}/${proto} owned by $who (node already running)"
     else
       emit network "net.port.$spec" WARN "port ${port}/${proto} occupied by ${who:-?} — must be free or owned by monad-*" \
@@ -1058,9 +1060,10 @@ check_ports_free() {
 }
 
 check_firewall() {
-  if require_cmd ufw && ufw status 2>/dev/null | grep -q "Status: active"; then
-    local ufw_status missing="" restricted=""
-    ufw_status=$(ufw status 2>/dev/null)
+  local ufw_status missing="" restricted=""
+  if require_cmd ufw && ! ufw_status=$(LC_ALL=C ufw status 2>/dev/null); then
+    emit network "net.firewall" SKIP "UFW status unavailable. Verify with sudo ufw status."
+  elif [[ ${ufw_status:-} == "Status: active"* ]]; then
     for spec in $NET_PORTS_REQUIRED; do
       local port="${spec%/*}" proto="${spec#*/}"
       # ufw rules appear as "8000/tcp ALLOW IN Anywhere", "8000 ALLOW IN Anywhere" (any proto),
@@ -1133,6 +1136,8 @@ check_firewall() {
              $'DANGER:      next `ufw reload` or rule change can drop your SSH session.\nQuick fix:   for p in '"${_ssh_missing}"$'; do sudo ufw allow ${p}/tcp comment "ssh ${p}"; done\nVerify:      sudo ufw status | grep -E "'"$(echo "$_ssh_missing" | tr ' ' '|')"$'"/tcp"\nWhy:         operators frequently move SSH off :22; if ufw whitelist is stale\n             (still allows only :22 while sshd moved to :2222), the next reload\n             locks the operator out — recovery requires console/KVM.'
       fi
     fi
+  elif require_cmd ufw && [[ ${ufw_status:-} != "Status: inactive"* ]]; then
+    emit network "net.firewall" SKIP "Unrecognized UFW response."
   elif require_cmd ufw; then
     # Suggest the *actual* SSH port (from this connection if available, else
     # sshd_config). Hardcoding 22/tcp here would lock out operators on custom ports.
@@ -1296,6 +1301,10 @@ check_iptables_udp_filter() {
   #    sudo iptables -I INPUT -p udp --dport 8000 -m length --length 0:1400 -j DROP"
   if ! command -v iptables >/dev/null; then
     emit security "iptables.udp-filter" INFO "iptables not installed — skipping check"
+    return
+  fi
+  if ! iptables -S INPUT >/dev/null 2>&1; then
+    emit security "iptables.udp-filter" SKIP "Cannot inspect INPUT rules. Verify iptables permissions."
     return
   fi
   # Rule may live in either INPUT (classic netfilter-persistent setup) or
@@ -1502,6 +1511,8 @@ check_triedb_udev() {
       if [[ -z "$rule_uuid" ]]; then
         emit monad "monad.triedb-udev" SKIP "$rule has SYMLINK+=\"triedb\" but no ID_PART_ENTRY_UUID — cannot verify it targets the right partition" \
              $'Action:      blkid -s PARTUUID -o value $(readlink -f /dev/triedb)\n             ensure the rule matches that PARTUUID.'
+      elif [[ -z "$live_uuid" && ( -L /dev/triedb || -b /dev/triedb ) ]]; then
+        emit monad "monad.triedb-udev" SKIP "/dev/triedb present but PARTUUID unavailable. Verify device and permissions."
       elif [[ -z "$live_uuid" ]]; then
         emit monad "monad.triedb-udev" SKIP "$rule targets PARTUUID ${rule_uuid} but /dev/triedb is absent — cannot cross-check" \
              $'Why:         with no live device the rule cannot be validated; it may or may not fire on boot.'
@@ -1513,7 +1524,7 @@ check_triedb_udev() {
       fi
     else
       emit monad "monad.triedb-udev" WARN "$rule exists but no SYMLINK+=\"triedb\" entry — /dev/triedb may not appear on reboot" \
-           $'Action:      Find the triedb partition PARTUUID: blkid -s PARTUUID -o value /dev/<part>\n             Write the rule:\n               ENV{ID_PART_ENTRY_UUID}=="<PARTUUID>", MODE="0666", SYMLINK+="triedb"\n             to /etc/udev/rules.d/99-triedb.rules\n             udevadm control --reload && udevadm trigger\nVerify:      ls -l /dev/triedb   # after reboot too\nWhy:         disk enumeration is not stable across reboots; udev SYMLINK pins\n             /dev/triedb to a specific partition by PARTUUID.'
+           $'Action:      Find the triedb partition PARTUUID: blkid -s PARTUUID -o value /dev/<part>\n             Write the rule:\n               ENV{ID_PART_ENTRY_UUID}=="<PARTUUID>", GROUP="monad", MODE="0660", SYMLINK+="triedb"\n             to /etc/udev/rules.d/99-triedb.rules\n             udevadm control --reload && udevadm trigger\nVerify:      ls -l /dev/triedb   # after reboot too\nWhy:         disk enumeration is not stable across reboots; udev SYMLINK pins\n             /dev/triedb to a specific partition by PARTUUID.'
     fi
   else
     if [[ -L /dev/triedb ]]; then
@@ -1781,7 +1792,7 @@ except Exception:
 if isinstance(v, bool) or v is None:
     sys.exit(0)
 s = str(v)
-ok = {"monad_version": r"[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.~+-]*", "hardfork_timestamp": r"[0-9]+"}[path[-1]]
+ok = {"monad_services_version": r"[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.~+-]*", "monad_version": r"[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.~+-]*", "hardfork_timestamp": r"[0-9]+"}[path[-1]]
 if re.fullmatch(ok, s):
     print(s)
 ' "$net" "$field"
@@ -1807,15 +1818,39 @@ if re.fullmatch(ok, s):
 # Call it bare, not as $(network_target): a command substitution is a subshell, and the cache and
 # NET_NAME would be set there and lost.
 NET_TARGET_DONE=0
+RPC_TARGET=""
 NET_TARGET=""
 NET_NAME=""
 network_target() {
   if (( NET_TARGET_DONE == 0 )); then
     NET_TARGET_DONE=1
     NET_NAME=$(detect_network)
+    # This read-only fallback is for release checks only, never to choose a
+    # snapshot, perform a migration, change state or trigger a restart.
+    if [[ -z "$NET_NAME" ]] && require_cmd curl && require_cmd python3; then
+      local chain
+      chain=$(curl -qfsS --noproxy '*' -m 3 -H 'Content-Type: application/json' \
+        --data '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' \
+        http://127.0.0.1:8080 2>/dev/null | python3 -I -c '
+import json, sys
+try:
+    reply = json.load(sys.stdin)
+    if reply.get("id") == 1 and "error" not in reply:
+        print(int(reply["result"], 16))
+except (ValueError, KeyError, TypeError, AttributeError):
+    pass
+') || chain=""
+      case "$chain" in
+        10143) NET_NAME=testnet ;;
+        143) NET_NAME=mainnet ;;
+      esac
+    fi
     if [[ -n "$NET_NAME" ]] && command -v curl >/dev/null; then
-      NET_TARGET=$(curl -fsS -m 5 -H 'User-Agent: BeeHive/monad-tools' \
-        https://docs.monad.xyz/networks.json 2>/dev/null | networks_json_field "$NET_NAME" monad_version)
+      local manifest
+      manifest=$(curl -fsS -m 5 -H 'User-Agent: BeeHive/monad-tools' \
+        https://docs.monad.xyz/networks.json 2>/dev/null) || return 0
+      NET_TARGET=$(networks_json_field "$NET_NAME" monad_version <<<"$manifest")
+      RPC_TARGET=$(networks_json_field "$NET_NAME" monad_services_version <<<"$manifest")
     fi
   fi
 }
@@ -1853,6 +1888,22 @@ check_monad_install() {
   available=$(apt list --upgradable 2>/dev/null | awk '/^monad\// {print $2}' | head -1)
   network_target
   target=$NET_TARGET
+  if dpkg --compare-versions "$installed" ge 0.17.0; then
+    local rpc
+    rpc=$(dpkg-query -W -f='${db:Status-Status} ${Version}' monad-services 2>/dev/null || true)
+    if [[ $rpc != "installed "* ]]; then
+      emit monad "monad.rpc-package" WARN "No monad-services package detected. Required for a local RPC."
+    elif [[ -z "$RPC_TARGET" ]]; then
+      emit monad "monad.rpc-package" SKIP "$rpc. Network RPC target unavailable."
+    elif [[ $rpc == "installed $RPC_TARGET" ]]; then
+      emit monad "monad.rpc-package" PASS "monad-services $RPC_TARGET matches $NET_NAME"
+    else
+      emit monad "monad.rpc-package" WARN "monad-services $rpc, $NET_NAME target $RPC_TARGET"
+    fi
+    if [[ -r "$MONAD_NODE_TOML" ]] && grep -Eq '^[[:space:]]*deterministic_raptorcast_rollout[[:space:]]*=' "$MONAD_NODE_TOML"; then
+      emit monad "monad.obsolete-key" FAIL "Remove deterministic_raptorcast_rollout before the next start."
+    fi
+  fi
 
   # The install and upgrade pages end with `apt-mark hold monad`: the apt repo carries every
   # network's versions, so an unheld package follows the newest one, approved for this network

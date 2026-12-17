@@ -7,7 +7,7 @@
 # │ services. On a full-node that is safe. On an ACTIVE VALIDATOR a restart in  │
 # │ your proposal slot = MISSED BLOCKS (and possible penalties). The script     │
 # │ auto-detects a non-burn beneficiary in node.toml and REFUSES to restart     │
-# │ unless ALLOW_VALIDATOR_RESTART=1 is set explicitly.                         │
+# │ even if a legacy restart override was configured.                           │
 # └─────────────────────────────────────────────────────────────────────────────┘
 #
 # Targets the "local timeout deadlock": a full-node that drops below the
@@ -72,7 +72,6 @@ SESS_TARGET="${SESS_TARGET:-3}"    # NUM_UPSTREAM_VALIDATORS target, for alert c
 STATESYNC_STALL_MIN="${STATESYNC_STALL_MIN:-30}"   # minutes of frozen height while syncing → alert
 
 RESTART_COOLDOWN="${RESTART_COOLDOWN:-1800}"            # min seconds between restarts
-ALLOW_VALIDATOR_RESTART="${ALLOW_VALIDATOR_RESTART:-0}" # safety gate, see header
 NODE_TOML="${NODE_TOML:-/home/monad/monad-bft/config/node.toml}"
 ALERT_WEBHOOK="${ALERT_WEBHOOK:-}"                      # optional Slack/Discord/Telegram webhook
 
@@ -93,15 +92,14 @@ Run with no arguments. Intended for cron, e.g.
 It reads the local and network block heights over RPC and, when the local head
 is frozen, restarts the monad services. On an ACTIVE VALIDATOR a restart during
 your proposal slot costs blocks, so a non-burn beneficiary in node.toml blocks
-the restart unless ALLOW_VALIDATOR_RESTART=1 is set.
+the restart. Legacy validator overrides are ignored.
 
 Environment:
   RPC, NET_RPC              node and network RPC endpoints
   MIN_ADVANCE               blocks the local head must gain per run (default 50)
   GAP_ALERT                 blocks behind the network head that is unhealthy
   RESTART_COOLDOWN          minimum seconds between restarts (default 1800)
-  NODE_MODE                 fullnode for a known full node that omits its stake series
-  ALLOW_VALIDATOR_RESTART   1 to permit restarts on a validator (default 0)
+  NODE_MODE                 fullnode requires a verified full node and zero stake data
   STATE_DIR                 where the last-seen height is kept
   ALERT_WEBHOOK             optional webhook for alerts
   NODE_TOML                 path to node.toml
@@ -181,16 +179,16 @@ otel_gauge() {
 # missing sample do not establish membership. Require a single explicitly
 # configured zero beneficiary before allowing the normal full-node path.
 GATE_BLOCK_RESTART=0
-if [ "$ALLOW_VALIDATOR_RESTART" != "1" ]; then
-  stake_rc=0
-  SELF_BPS=$(otel_gauge 'monad_state_node_state_self_stake_bps') || stake_rc=$?
-  BEN=$(sed -nE 's/^[[:space:]]*beneficiary[[:space:]]*=[[:space:]]*"([0-9a-fA-Fx]+)"[[:space:]]*(#.*)?$/\1/p' "$NODE_TOML" 2>/dev/null)
-  if [[ "$BEN" != 0x0000000000000000000000000000000000000000 ||
-        ( "$SELF_BPS" != 0 && ( "$stake_rc" != 1 || "${NODE_MODE:-auto}" != fullnode ) ) ||
-        "${NODE_MODE:-auto}" == validator ]]; then
-    log "validator or unconfirmed role (stake_bps=${SELF_BPS:-unknown}); automatic restart blocked."
-    GATE_BLOCK_RESTART=1
-  fi
+full_node_proven() {
+  local stake ben
+  stake=$(otel_gauge monad_state_node_state_self_stake_bps) || return 1
+  ben=$(sed -nE 's/^[[:space:]]*beneficiary[[:space:]]*=[[:space:]]*"([0-9a-fA-Fx]+)"[[:space:]]*(#.*)?$/\1/p' "$NODE_TOML" 2>/dev/null) || return 1
+  [[ "$ben" == 0x0000000000000000000000000000000000000000 &&
+     "$stake" == 0 && "${NODE_MODE:-auto}" == fullnode ]]
+}
+if ! full_node_proven; then
+  log "validator or unconfirmed full-node role; automatic restart blocked."
+  GATE_BLOCK_RESTART=1
 fi
 
 # ---- gather RPC signals (authoritative restart triggers) ----
@@ -305,6 +303,17 @@ if [ $(( NOW - LAST )) -lt "$RESTART_COOLDOWN" ]; then
   exit 2
 fi
 
+# Confirm the reference is moving, and recheck role and local state.
+sleep 2
+HEAD2=$(rpc_quantity "$NET_RPC" eth_blockNumber) || HEAD2=0
+METRICS=$(curl -fsS -m5 "$OTEL" 2>/dev/null) || METRICS=""
+if (( HEAD2 <= HEAD )) || [[ "$(rpc_quantity "$NET_RPC" eth_chainId)" != "$LOCAL_CHAIN" ||
+   "$(rpc_quantity "$RPC" eth_chainId)" != "$LOCAL_CHAIN" ||
+   "$(rpc_quantity "$RPC" eth_blockNumber)" != "$LOCAL" ||
+   "$(otel_gauge monad_statesync_syncing)" != 0 ]] || ! full_node_proven; then
+  alert "Cannot confirm a frozen full node on an advancing chain. Restart deferred."
+  exit 2
+fi
 # ---- recovery: restart services ----
 log "ACTION: restarting services: $SERVICES"
 write_state "$COOLDOWN_FILE" "$NOW" || { alert "cannot persist restart cooldown"; exit 3; }

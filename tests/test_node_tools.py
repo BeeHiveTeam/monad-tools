@@ -27,6 +27,60 @@ class Doctor(unittest.TestCase):
         self.assertTrue(source.endswith("\nmain\n"))
         return run(["bash"], env, source.removesuffix("\nmain\n") + "\n" + commands).stdout
 
+    def test_iptables_not_readable(self):
+        result = self.check("""
+iptables() { return 4; }
+emit() { echo "$*"; }
+check_iptables_udp_filter
+""")
+        self.assertIn("iptables.udp-filter SKIP", result)
+        self.assertNotIn("WARN", result)
+
+    def test_rpc_network_fallback_for_release_only(self):
+        for chain, expected in [("0x279f", "testnet"), ("0x8f", "mainnet"), ("0x1", "unknown")]:
+            result = self.check("""
+detect_network() { echo ""; }
+curl() {
+    if [[ $* == *eth_chainId* ]]; then
+        printf '{"id":1,"result":"%s"}' "$CHAIN"
+    else
+        echo '{}'
+    fi
+}
+network_target
+echo "network=${NET_NAME:-unknown}"
+""", {"CHAIN": chain})
+            self.assertIn("network=" + expected, result)
+
+    def test_ufw_not_readable(self):
+        result = self.check("""
+ufw() { return 1; }
+emit() { echo "$*"; }
+check_firewall
+""")
+        self.assertIn("net.firewall SKIP", result)
+        self.assertNotIn("inactive", result)
+
+    def test_rpc_release_and_retired_setting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "node.toml"
+            config.write_text("deterministic_raptorcast_rollout = true\\n")
+            result = self.check("""
+emit() { echo "$*"; }
+dpkg() {
+    if [[ $1 == -l ]]; then echo 'hi  monad 0.17.1'; else command dpkg "$@"; fi
+}
+dpkg-query() {
+    if [[ ${!#} == monad ]]; then echo 0.17.1; else echo 'installed 0.1.1'; fi
+}
+apt() { :; }
+detect_network() { echo testnet; }
+curl() { echo '{"testnet":{"monad_version":"0.17.1","monad_services_version":"0.1.1"}}'; }
+check_monad_install
+""", {"MONAD_NODE_TOML": str(config)})
+            self.assertIn("monad.rpc-package PASS", result)
+            self.assertIn("monad.obsolete-key FAIL", result)
+
     def test_empty_section(self):
         for args in (["--section"], ["--section="]):
             self.assertEqual(run([ROOT / "doctor/monad-doctor", *args]).returncode, 64)
@@ -95,7 +149,7 @@ check_mip8_timeline""", {"SAMPLE": sample})
 
 
 class Watchdog(unittest.TestCase):
-    def blocked(self, metric, beneficiary, expect_restart, role="auto", help_only=False, ref="0x1800",
+    def blocked(self, metric, beneficiary, expect_restart, role="fullnode", help_only=False, ref="0x1800",
                 reference_chain="0x279f", cooldown=None, locked=False, syncing=False):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -108,11 +162,14 @@ class Watchdog(unittest.TestCase):
             if beneficiary is not None:
                 (root / "node.toml").write_text(f'beneficiary = "{beneficiary}"\n')
             for name, body in {
+                "sleep": "exit 0",
                 "systemctl": 'echo "$*" >> "$STATE_DIR/service-log"',
                 "curl": '''echo called >> "$STATE_DIR/curl-log"
 case "$*" in
   *reference*eth_chainId*) printf '{"result":"%s"}\n' "$REFERENCE_CHAIN" ;;
-  *reference*eth_blockNumber*) printf '{"result":"%s"}\n' "$REFERENCE_BLOCK" ;;
+  *reference*eth_blockNumber*)
+    if [ -f "$STATE_DIR/observed" ] && [ "$REFERENCE_BLOCK" = 0x1800 ]; then echo '{"result":"0x1801"}'
+    else touch "$STATE_DIR/observed"; printf '{"result":"%s"}\n' "$REFERENCE_BLOCK"; fi ;;
   *eth_chainId*) echo '{"result": "0x279f"}' ;;
   *eth_blockNumber*) echo '{"result": "0x1234"}' ;;
   *) [ -z "$METRIC" ] || printf '%s\n' "monad_state_node_state_self_stake_bps $METRIC"
@@ -136,13 +193,13 @@ esac''',
         for metric, beneficiary, role, restart in [
             ("49", ZERO, "auto", False), ("", None, "auto", False),
             ("0", SENDER, "auto", False), ("", ZERO, "auto", False), ("NaN", ZERO, "auto", False),
-            ("0e0", ZERO, "auto", True), ("", ZERO, "fullnode", True), ("0", ZERO, "validator", False),
+            ("0e0", ZERO, "auto", False), ("", ZERO, "fullnode", False), ("0", ZERO, "fullnode", True), ("0", ZERO, "validator", False),
         ]:
             with self.subTest(metric=metric, beneficiary=beneficiary, role=role):
                 self.blocked(metric, beneficiary, restart, role)
 
     def test_same_chain_reference_must_be_ahead(self):
-        for ref, chain in [("0x1234", "0x279f"), ("0x1300", "0x8f"), ("", ""), ("0x", "0x279f")]:
+        for ref, chain in [("0x1700", "0x279f"), ("0x1234", "0x279f"), ("0x1300", "0x8f"), ("", ""), ("0x", "0x279f")]:
             with self.subTest(ref=ref, chain=chain):
                 self.blocked("0", ZERO, False, ref=ref, reference_chain=chain)
 
