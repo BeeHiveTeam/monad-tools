@@ -425,10 +425,64 @@ class Image(unittest.TestCase):
                 )
 
 
+class DashboardBoundary(unittest.TestCase):
+    def test_refuses_nonlocal_bind_before_opening_a_port(self):
+        with patch.object(panel.ThreadingHTTPServer, "server_bind") as bind:
+            for addr in ("", "localhost", "0.0.0.0", "192.0.2.7", "::", "::1"):
+                with self.subTest(addr=addr), self.assertRaises(ValueError):
+                    panel.LocalPanelServer((addr, 0), panel.Handler)
+            bind.assert_not_called()
+
+    def test_actual_socket_is_checked_before_listen(self):
+        with panel.LocalPanelServer(("127.0.0.1", 0), panel.Handler, False) as srv:
+            srv.server_port = 54444
+            with patch.object(srv, "socket") as sock:
+                for addr in [("0.0.0.0", 54444), ("127.0.0.1", 54445)]:
+                    sock.getsockname.return_value = addr
+                    with self.assertRaises(ValueError):
+                        srv.server_activate()
+                sock.listen.assert_not_called()
+
+    def test_loopback_client_and_destination_required(self):
+        with panel.LocalPanelServer(("127.0.0.1", 0), panel.Handler) as srv:
+            addr = ("127.0.0.1", srv.server_port)
+            self.assertTrue(srv.verify_request(srv.socket, addr))
+            self.assertFalse(srv.verify_request(srv.socket, ("192.0.2.9", 49222)))
+            with patch.object(srv, "socket") as client:
+                client.getsockname.return_value = ("192.0.2.7", srv.server_port)
+                self.assertFalse(srv.verify_request(client, addr))
+
+    def test_check_classifies_local_socket_table(self):
+        ok = "LISTEN 0 5 127.0.0.1:43127 0.0.0.0:*"
+        for output, code in [
+            (ok, 0), ("", 2), ("unreadable", 2), (ok.replace("43127", "43128"), 2),
+            (ok.replace("127.0.0.1", "0.0.0.0"), 1),
+            (ok.replace("127.0.0.1", "192.0.2.9"), 1),
+            (ok + "\nLISTEN 0 5 [::]:43127 [::]:*", 1),
+        ]:
+            with self.subTest(output=output), patch.object(panel.subprocess, "run") as run, \
+                    patch("builtins.print") as msg:
+                run.return_value.stdout = output
+                self.assertEqual(panel.serve(["--check", "43127"]), code)
+                self.assertEqual(run.call_args.args[0][-1], ":43127")
+                self.assertNotIn("192.0.2.9", str(msg.call_args))
+
+    def test_check_does_not_succeed_without_ss(self):
+        with patch.object(panel.subprocess, "run", side_effect=FileNotFoundError), patch("builtins.print"):
+            self.assertEqual(panel.check_listener(43127), 2)
+
+    def test_invalid_check_arguments_do_not_start_a_listener(self):
+        with patch.object(panel, "LocalPanelServer") as srv, patch("sys.stderr", io.StringIO()):
+            for args in (["--check", "0"], ["--check", "65536"], ["bad", "--check", "5000"]):
+                with self.assertRaises(SystemExit):
+                    panel.serve(args)
+            srv.assert_not_called()
+
+
 class Http(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.server = panel.ThreadingHTTPServer(("127.0.0.1", 0), panel.Handler)
+        cls.server = panel.LocalPanelServer(("127.0.0.1", 0), panel.Handler)
         cls.port = cls.server.server_port
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
@@ -446,12 +500,71 @@ class Http(unittest.TestCase):
         conn.close()
         return status
 
+    def test_tokens_are_not_shared_between_listeners(self):
+        with panel.LocalPanelServer(("127.0.0.1", 0), panel.Handler) as other:
+            self.assertEqual(self.request(Authorization="Bearer " + other.token), 403)
+
+    def test_reject_proxy_indicators_before_api_or_assets(self):
+        auth = {"Authorization": "Bearer " + self.server.token}
+        for h in ("Forwarded", "x-Forwarded-For", "X-Forwarded-Proto", "X-Real-IP", "Via", "CF-Connecting-IP"):
+            with self.subTest(header=h):
+                self.assertEqual(self.request("/", **{h: "test"}), 403)
+                self.assertEqual(self.request(**auth, **{h: "test"}), 403)
+
+    def test_fetch_metadata_and_origin(self):
+        auth = {"Authorization": "Bearer " + self.server.token}
+        self.assertEqual(self.request("/", **{"Sec-Fetch-Site": "none"}), 200)
+        self.assertEqual(self.request(**auth, **{"Sec-Fetch-Site": "same-origin"}), 200)
+        self.assertEqual(self.request(**auth, **{"Sec-Fetch-Site": "cross-site"}), 403)
+        self.assertEqual(self.request(Origin="null", **auth), 403)
+        self.assertEqual(self.request(Origin="https://example.org", **auth), 403)
+        self.assertEqual(self.request(Host=f"localhost:{self.port}", **auth), 403)
+        self.assertEqual(self.request(Host="127.0.0.1:1", **auth), 403)
+
+    def test_duplicate_headers_are_rejected(self):
+        for name, value in (("Host", f"127.0.0.1:{self.port}"),
+                            ("Authorization", "Bearer " + self.server.token)):
+            conn = HTTPConnection("127.0.0.1", self.port, timeout=3)
+            try:
+                conn.putrequest("GET", "/api")
+                conn.putheader("Authorization", "Bearer " + self.server.token)
+                conn.putheader(name, value)
+                conn.endheaders()
+                self.assertEqual(conn.getresponse().status, 403)
+            finally:
+                conn.close()
+
+    def test_lab_posts_still_require_local_headers(self):
+        headers = {
+            "Authorization": "Bearer " + self.server.token,
+            "Origin": f"http://127.0.0.1:{self.port}",
+            "Content-Type": "application/json",
+        }
+        with patch.object(self.server, "transport", "mock"), patch.object(panel, "job") as job:
+            for bad in ({"Forwarded": "test"}, {"X-Forwarded-Port": "80"},
+                        {"Sec-Fetch-Site": "same-site"}, {"Origin": "https://example.org"}):
+                self.assertEqual(self.request(method="POST", body="{}", **{**headers, **bad}), 403)
+            job.assert_not_called()
+
+    def test_authorized_lab_request(self):
+        headers = {
+            "Authorization": "Bearer " + self.server.token,
+            "Origin": f"http://127.0.0.1:{self.port}",
+            "Content-Type": "application/json",
+        }
+        started = threading.Event()
+        with patch.object(self.server, "transport", "mock"), patch.dict(panel.status, busy=False), \
+                patch.object(panel, "job", side_effect=lambda *_: started.set()) as job:
+            self.assertEqual(self.request(method="POST", body='{"action":"inspect"}', **headers), 202)
+            self.assertTrue(started.wait(2))
+            job.assert_called_once_with({"action": "inspect"}, "mock")
+
     def test_token(self):
         self.assertEqual(self.request(), 403)
-        self.assertEqual(self.request(Authorization="Bearer " + panel.token), 200)
+        self.assertEqual(self.request(Authorization="Bearer " + self.server.token), 200)
 
     def test_origin_and_host(self):
-        auth = dict(Authorization="Bearer " + panel.token)
+        auth = dict(Authorization="Bearer " + self.server.token)
         self.assertEqual(self.request("/", Host="example.com"), 403)
         self.assertEqual(
             self.request(method="POST", body="{}", Origin="https://example.org", **auth), 403
@@ -460,7 +573,7 @@ class Http(unittest.TestCase):
 
     def test_readonly_mode_rejects_valid_posts(self):
         headers = {
-            "Authorization": "Bearer " + panel.token,
+            "Authorization": "Bearer " + self.server.token,
             "Origin": f"http://127.0.0.1:{self.port}",
             "Content-Type": "application/json",
         }
@@ -473,16 +586,58 @@ class Http(unittest.TestCase):
                 )
             job.assert_not_called()
 
-    def test_body_and_lock(self):
-        head = {
-            "Authorization": "Bearer " + panel.token,
+    def test_panel_accepts_each_guest_operation(self):
+        plan = dict(action="plan", net="testnet", role="full", home="system", db="LABTARGET1234")
+        requests = [
+            plan,
+            dict(plan, role="validator", net="mainnet"),
+            dict(plan, action="install", confirm="INSTALL system LABTARGET1234"),
+            dict(plan, action="install", home="LABDATAA1234", confirm="INSTALL LABDATAA1234 LABTARGET1234"),
+            *[dict(action=a) for a in ("inspect", "check", "verify", "diagnose")],
+            *[dict(action=a, confirm=a.upper() + " LABDATAB1234")
+              for a in ("apply", "rollback", "backup", "restore")],
+        ]
+        self.assertEqual({req["action"] for req in requests}, r.ACTIONS)
+        for req in requests:
+            with self.subTest(req=req):
+                self.assertEqual(json.loads(json.dumps(req), object_pairs_hook=panel.parse_request), req)
+
+    def test_invalid_request_never_starts_transport(self):
+        headers = {
+            "Authorization": "Bearer " + self.server.token,
             "Origin": f"http://127.0.0.1:{self.port}",
             "Content-Type": "application/json",
         }
-        for body in ["x" * 1024, "[]", "broken", '{"action":5}']:
-            self.assertEqual(self.request(method="POST", body=body, **head), 400)
-        with patch.dict(panel.status, busy=True):
-            self.assertEqual(self.request(method="POST", body='{"action":"install"}', **head), 409)
+        install = dict(action="install", net="testnet", role="full", home="system",
+                       db="LABTARGET1234", confirm="INSTALL system LABTARGET1234")
+        invalid = [
+            {}, {"action": "unknown"}, {"action": "inspect", "extra": "field"},
+            {"action": "restore"}, {"action": "apply", "confirm": "RESTORE LABTARGET1234"},
+            {"action": "plan"}, {"action": "install"}, dict(install, role="validator"),
+            dict(install, net="mainnet"), dict(install, confirm="INSTALL system LABTARGET0123"),
+            dict(install, home="LABTARGET1234", confirm="INSTALL LABTARGET1234 LABTARGET1234"),
+            dict(install, home="LABDATAA5678", confirm="INSTALL LABDATAA5678 LABTARGET1234"),
+            dict(install, db="LABGUARD1234", confirm="INSTALL system LABGUARD1234"),
+        ]
+        with patch.object(self.server, "transport", "mock"), patch.dict(panel.status, busy=False), \
+                patch.object(panel, "job") as job:
+            bodies = [json.dumps(item) for item in invalid] + ['{"action":"plan","action":"inspect"}']
+            for body in bodies:
+                with self.subTest(body=body):
+                    self.assertEqual(self.request(method="POST", body=body, **headers), 400)
+            job.assert_not_called()
+            self.assertFalse(panel.status["busy"])
+
+    def test_body_and_lock(self):
+        head = {
+            "Authorization": "Bearer " + self.server.token,
+            "Origin": f"http://127.0.0.1:{self.port}",
+            "Content-Type": "application/json",
+        }
+        with patch.object(self.server, "transport", "mock"), patch.dict(panel.status, busy=True):
+            for body in ["x" * 1024, "[]", "broken", '{"action":5}']:
+                self.assertEqual(self.request(method="POST", body=body, **head), 400)
+            self.assertEqual(self.request(method="POST", body='{"action":"inspect"}', **head), 409)
 
 
 if __name__ == "__main__":

@@ -65,6 +65,15 @@ function setLabels() {
   $("#sections").setAttribute("aria-label", tr("Sections", "Разделы"));
   $("#source").setAttribute("aria-label", tr("Data source", "Источник данных"));
   document.title = tr("Monad Tools · Local dashboard", "Monad Tools · Панель управления");
+  $("#accessTitle").textContent = tr("Private dashboard", "Закрытая панель");
+  $("#accessHelp").textContent = tr(
+    "Open the full session link from your terminal. For remote access, first connect through a local SSH tunnel.",
+    "Откройте полную ссылку из терминала. Для удалённого доступа сначала подключитесь через локальный SSH-туннель."
+  );
+  $("#accessWarning").textContent = tr(
+    "Local access only · Use an SSH tunnel from another computer. Never expose this port or share the session link.",
+    "Только локальный доступ · С другого компьютера подключайтесь через SSH-туннель. Не открывайте порт наружу и не передавайте ссылку."
+  );
   $("#load").textContent = tr("Open JSON", "Открыть JSON");
   $("#sync").textContent = tr("Refresh data", "Обновить данные");
   $('label[for="phrase"]').textContent = tr("To confirm, type", "Для подтверждения введите");
@@ -94,10 +103,38 @@ setLabels();
 
 
 const time = (t) => new Date(t * 1000).toISOString().slice(11, 19) + " UTC";
-const key = location.hash.slice(1) || sessionStorage.getItem("access");
-history.replaceState(null, "", "/");
-if (key) sessionStorage.setItem("access", key);
+function sessionKey() {
+  const fragment = location.hash.slice(1);
+  history.replaceState(null, "", "/");
+  if (location.protocol !== "http:" || location.hostname !== "127.0.0.1" ||
+      !location.port || window.self !== window.top) return null;
+
+  let value = fragment;
+  try {
+    if (!value) value = sessionStorage.getItem("access");
+  } catch {
+    // The full session link also works with browser storage disabled.
+  }
+  return typeof value === "string" && /^[A-Za-z0-9_-]{43}$/.test(value) ? value : null;
+}
+// Pasting the full link on the locked page can change just the URL fragment.
+window.addEventListener("hashchange", () => {
+  if ($("main").hidden && location.hash) location.reload();
+});
+const key = sessionKey();
 const headers = { Authorization: "Bearer " + key, "Content-Type": "application/json" };
+
+function setAccess(allowed) {
+  $("aside").hidden = !allowed;
+  $("main").hidden = !allowed;
+  $("#accessGate").hidden = allowed;
+  try {
+    if (allowed) sessionStorage.setItem("access", key);
+    else sessionStorage.removeItem("access");
+  } catch {
+    // Session storage is optional.
+  }
+}
 
 const paths = {
   history: "M3 7q0-4 9-4t9 4v10q0 4-9 4t-9-4z M3 7q0 4 9 4t9-4M3 12q0 4 9 4t9-4",
@@ -612,8 +649,11 @@ function draw() {
 window.addEventListener("resize", () => plot?.());
 async function poll() {
   const res = await fetch("/api", { headers });
+  if (res.status === 403) setAccess(false);
   if (!res.ok) throw Error();
   const j = await res.json();
+  if (typeof j.readOnly !== "boolean") throw Error();
+  setAccess(true);
   readOnly = j.readOnly === true;
   if (j.revision !== revision || busy !== j.busy) {
     stale = !!j.error;
@@ -637,13 +677,14 @@ function failed() {
     tr("Connection to the dashboard lost. Reopen the session link and check the log.", "Связь с панелью прервалась. Повторно откройте ссылку сеанса и проверьте журнал.");
 }
 async function start(action, confirm) {
-  if (readOnly || busy || (source && action !== "inspect")) return;
+  if ($("main").hidden || readOnly || busy || (source && action !== "inspect")) return;
   busy = true;
   draw();
   const request = ["plan", "install"].includes(action)
     ? { action, net, role, home, db, confirm }
     : { action, confirm };
   const res = await fetch("/api", { method: "POST", headers, body: JSON.stringify(request) });
+  if (res.status === 403) setAccess(false);
   if (!res.ok && res.status !== 409) throw Error();
   await poll();
 }
@@ -714,12 +755,14 @@ document.onclick = (e) => {
 };
 $("#phrase").oninput = () =>
   ($("#accept").disabled = $("#phrase").value !== $("#phraseText").textContent);
-poll()
-  .then(() => {
-    if (!readOnly && !busy && (!d || ($("#notice").className === "error" && $("#notice").textContent)))
-      return start("inspect");
-  })
-  .catch(failed);
+if (key) {
+  poll()
+    .then(() => {
+      if (!readOnly && !busy && (!d || ($("#notice").className === "error" && $("#notice").textContent)))
+        return start("inspect");
+    })
+    .catch(failed);
+}
 
 function monitor(d, page, period, filter) {
   const q = d.performance,

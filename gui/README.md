@@ -1,5 +1,8 @@
 # Monad Tools GUI
 
+> [!WARNING]
+> Private access only. Use the dashboard on the same machine or over a loopback-only SSH forward. Never expose this port to the network. The session URL grants access and must stay private.
+
 ## Local dashboard
 
 Run `./monad-tools gui` as a normal user. Open the private loopback URL in the same environment. Without a lab adapter the server rejects all POST requests. Open one or more local reports in the browser and select the source in the header. The timestamp on each report is the collection time. The report is static. The browser does not upload imported files to the server or store them across reloads.
@@ -15,12 +18,45 @@ The dashboard supports up to 12 files of at most 2 MiB each. A validator report 
 
 Use **EN** or **RU** to change the dashboard language. It starts in English regardless of browser locale. When browser storage is available, the dashboard remembers your selection for this origin. Switching languages keeps the open snapshots, filters and disk selection in memory. The language setting does not change commands or confirmation phrases.
 
+## Connect through SSH
+
+The dashboard binds to IPv4 loopback on the machine running it. If your browser runs on that same machine, use the printed URL directly. If the dashboard runs on a server, use an SSH local forward from your computer. SSH is also used by the optional lab adapter for a separate purpose. Viewing a report does not require that adapter.
+
+1. **On the server**, open an SSH session, enter the repository directory and start the dashboard as an ordinary user. Keep the session open.
+
+   ```sh
+   ./monad-tools gui
+   ```
+
+   The terminal prints a private URL such as `http://127.0.0.1:43127/#SESSION_TOKEN`. The port and token are examples. Use the values printed for this run. Do not share the URL, put it in scripts or include it in screenshots.
+
+2. **On your computer**, open a second local terminal. In OpenSSH, replace both instances of `43127` with the printed port and replace `operator@server.example` with your normal SSH destination. Add `-p PORT` before the destination for a nonstandard SSH port.
+
+   ```sh
+   ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:43127:127.0.0.1:43127 operator@server.example
+   ```
+
+   To check the listener on Linux, open another shell on the server and run `./monad-tools gui --check 43127` from the checkout. Substitute the actual port. The check reads the local TCP socket table with `ss`. It never connects to the port. Exit code 0 means one listener on 127.0.0.1, 1 means an unexpected binding, and 2 means the check could not confirm a listener. It does not verify the process identity, forwarding rules, or public reachability. Check the computer end of the tunnel separately.
+
+   Keep the tunnel open. The server must allow local TCP forwarding for your SSH account. In MobaXterm, use a **local port forwarding** tunnel with the same forwarded port, remote host `127.0.0.1`, the same remote port and your usual SSH login. Bind the client end to loopback only. No inbound firewall rule for the dashboard is required.
+
+3. **In the browser on your computer**, paste the full URL printed in step 1, including the fragment after `#`. Use exactly `127.0.0.1` and the same port at both ends. The dashboard checks the HTTP Host header. Changing the browser URL to `localhost` or using a different local port returns HTTP 403.
+
+4. Choose **Open JSON** to load a report from your computer. If the report was created on a node, transfer it privately via SFTP or SCP first. The tunnel transports the dashboard connection. It does not synchronize files or refresh snapshots. With no lab adapter the dashboard is read-only.
+
+5. When finished, stop the tunnel and the dashboard with Ctrl+C in their respective terminals. If the local port is busy, restart the dashboard for a new port and use its new URL. A different port is a different browser origin, so you may need to select your preferred language again.
+
+The server checks the bound socket, accepted connection, Host, origin and session token. It rejects common proxy headers. A transparent relay on the same machine can look like a local client. Keep the link private, avoid logging it, and never publish the listener through a reverse proxy, shared tunnel, container port or firewall rule. The panel does not need public access.
+
+See [OpenSSH local port forwarding](https://man.openbsd.org/ssh.1#L) and [MobaXterm SSH tunnels](https://mobaxterm.mobatek.net/documentation.html).
+
 ## Isolated KVM rehearsal
 
 This build exercises installation, a pinned offline package change and local recovery on a disposable Ubuntu 24.04 guest. It cannot administer an existing production node. It never enables BFT, execution or RPC, takes a validator key, or joins a network. The browser sees structured status and a history of the last 40 operations.
 
 ## Trust boundary
 
+- The panel checks the requested operation, exact fields, lab disk labels and required confirmation before starting SSH. The guest independently checks the profile, disk inventory and live state. Mainnet and validator profiles are available for planning only.
 - Run the panel as an ordinary account on the operator workstation. The listener uses an ephemeral IPv4 loopback port. Keep the session URL private. Close the process after testing.
 - A private executable supplied by the operator transports one JSON request on stdin over SSH to a fixed guest command. It returns newline-delimited JSON on stdout. The browser can select a pair of serial numbers from the guest inventory. The guest validates both roles independently. Host, command, filesystem paths and packages are fixed. Use a distinct lab SSH identity, pinned host key and no forwarding.
 - Only the guest command runs as root. Keep the checkout and its parent directories root-owned and unwritable by other users. Do not give a general network service sudo privileges.

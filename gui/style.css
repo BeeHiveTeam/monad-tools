@@ -1220,3 +1220,19 @@ nav button {
 @media (max-width: 309px) {
   .brand svg { display:none; }
 }
+
+#accessGate {
+  max-width: 500px;
+  margin: 12vh auto;
+  padding: 24px;
+}
+#accessWarning {
+  margin: 14px 0 0;
+  padding: 10px 14px;
+  border: 1px solid #635036;
+  border-radius: 10px;
+  color: #ffda9e;
+  background: #241f1c;
+  font-size: 13px;
+  line-height: 1.5;
+}

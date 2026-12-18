@@ -8,7 +8,11 @@
     <script defer src="/app.js"></script>
   </head>
   <body>
-    <aside>
+    <section id="accessGate" role="status">
+      <h1 id="accessTitle">Private dashboard</h1>
+      <p id="accessHelp">Open the private session link locally or through an SSH tunnel.</p>
+    </section>
+    <aside hidden>
       <div class="brand">
         <svg width="33" height="33" viewBox="0 0 36 36" fill="none" aria-hidden="true">
           <path d="M18 2 32 10V26L18 34 4 26V10Z" fill="#ad94ff" />
@@ -29,7 +33,8 @@
       <nav id="sections" aria-label="Sections"></nav>
       <div class="bottom" id="mode"></div>
     </aside>
-    <main>
+    <main hidden>
+      <div id="accessWarning" role="note">Local access only. Never expose the port or share the session link.</div>
       <header>
         <select id="source" aria-label="Data source"></select>
         <span class="pill" id="network"></span><time id="time"></time>

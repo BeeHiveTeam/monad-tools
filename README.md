@@ -25,6 +25,9 @@ Doctor checks the host, network and node configuration. The quick check skips di
 
 ## Local dashboard
 
+> [!WARNING]
+> Keep the dashboard on `127.0.0.1`. From another computer, use a [local SSH tunnel](gui/README.md#connect-through-ssh) bound to loopback on both ends. Never publish the port or share the session link. On Linux, run `./monad-tools gui --check PORT` with the printed port to check the local listener.
+
 Start a local session with `./monad-tools gui`. Open the loopback URL printed in your terminal. Keep this URL private. Without a lab adapter the dashboard only reads reports. It cannot start maintenance jobs.
 
 ![Monad Tools dashboard with example peer counts, vote delay and diagnostic checks](docs/screenshots/overview.png)
