@@ -1,0 +1,48 @@
+{
+  "release": {
+    "checksums": [
+      "88c046d5dc74fb1c7cdd6a39248ed930d541c37d849a315143dc259c6793edc4  .gitignore",
+      "1b8b039bc28b47fc2c1807aca6251258329623a0a52b8df3bfb55db1485796fb  LICENSE",
+      "59854984853104df5c353e2f681a15fc7924742f9a2e468c29af248dce45ce03  VERSION",
+      "622c5357a9b0c86c7643bce394b5bd5dbf92e7986a5cf7e95eaf43052046d211  doctor/monad-doctor",
+      "5b50870ec51639615306cdd9a551a6d10e96ff04f1cff45a82eb41264ad8ac63  gui/__init__.py",
+      "16bc88f8fbb0a912b03cb6894df7e20c55e65661cc9f32f81cce25761a095c5c  gui/app.js",
+      "63c54d7cf5de20925be8fe4d194a5ed8acd246a14fd4459f85b962ff3a0f4ed2  gui/images.py",
+      "81170a68a61eebee79946f07ddff486ba786ccb995eccca1260a0f18ee4b314a  gui/index.html",
+      "4748a4766d8bc683cf2f6437279bb37891948f707b9da2dafdc267fca9fb50fc  gui/panel.py",
+      "b512a1640802bda5b826b9f1d306a2ab477fbd198ea7ba748dfc1970193634b3  gui/release.py",
+      "a7ffcd70ab496c50b2c21fc9d00fd5b3d1d78e0767740ced38474151ac8aeca1  gui/runner.py",
+      "594ab0feb54a21d047ea9e84ff67d13eaf5ed195272b7ee6e022ab188b96af52  gui/snapshot.py",
+      "c4857f146b04a2d724120e67ece09659a5173d7fe0843cc734521c4a44e5937e  gui/style.css",
+      "f97040290e78e2344e97591318a15a9ee059e68b485f9409e2a61e73f3c9ef44  monad-tools",
+      "35cec3b66ba4280ed0e0fd872e8079356b22dec326aaa45fd498f680177f1dcc  ops/__init__.py",
+      "3a4afb77b7fe89d8fa963421e1173371db5ec5828a6a15117e30e27c1e208d9b  ops/common.py",
+      "dba76caf5e7cc0b6f758a7baeb5f99c7644f1d024183d449550ae1c0b41257d0  ops/keystore.py",
+      "b6babe121362fe23a2b04af5850d9e01391f0c8824b6f74575ac52dfcb2d00b7  ops/observe.py",
+      "1f6ccba0b416c02cca0af8d153d111cda307b025192efd17afdd59177df2f52c  ops/release.py",
+      "e1e7b185bce5170e9e761bfc1eff31c5b25e0636476339ce669a26e7d70efb67  ops/self_update.py",
+      "1f693d96ba0c3e053a7e781e72d8fe2201b22c993cc2a54e5ba31467f9245c02  ops/sign_release.py",
+      "e0229c2f913b7c1d40c414dfda2a68263d0f4337e9e3f06a074ba2aa42c7498d  ops/updates.py",
+      "26deb75c0806c8f86e0317a8eb63e89632b13c292e81b0d90f2504466e57dedb  ops/upgrade.py",
+      "9c052023b8e51c2a34b62fb16548b2f46616c8fa45d5d5e90ff05aeac5637830  ops/volumes.py",
+      "dfc09f65e1b32f44eefa426406eb18de71d105e633745bc2363b9cc545e13020  release-policy.json",
+      "ba68929ad2d7e1cd969184db121e2ea09f09fde25a906f4e261f2feb9c6ded50  staking/monad-delegate",
+      "c2400da565fb33781eee254acda8eea6586c372b8154cb2395414021f2ad06d7  validator-setup/monad-validator-setup",
+      "4335c6d81e2e512d3179de14e54a09400e35b6d21388bba007463665cb94e05e  watchdog/monad-watchdog"
+    ],
+    "critical_before": null,
+    "format": 1,
+    "monad": [
+      "0.17.0",
+      "0.17.1"
+    ],
+    "priority": "recommended",
+    "project": "BeeHiveTeam/monad-tools",
+    "summary": {
+      "en": "Signed updates and rollback, integrity checks and dashboard notifications.",
+      "ru": "Подписанные обновления и откат, проверка целостности и уведомления в панели."
+    },
+    "version": "1.0.0"
+  },
+  "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgV5Tg5PvgNhUEN+SOH9mkE81f7A\ndXEtwViQYIFtBEYM8AAAATbW9uYWQtdG9vbHMtcmVsZWFzZQAAAAAAAAAGc2hhNTEyAAAA\nUwAAAAtzc2gtZWQyNTUxOQAAAEDrk0rQGyL9yT27gkSsaz+JMjSqTTylvnWLS2ucxtFPDc\ng4aegPprnz4qta1znc/wwnqxJXOUvn+CUTdF0e5boJ\n-----END SSH SIGNATURE-----\n"
+}

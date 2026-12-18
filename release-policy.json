@@ -1,0 +1,12 @@
+{
+  "priority": "recommended",
+  "critical_before": null,
+  "monad": [
+    "0.17.0",
+    "0.17.1"
+  ],
+  "summary": {
+    "en": "Signed updates and rollback, integrity checks and dashboard notifications.",
+    "ru": "Подписанные обновления и откат, проверка целостности и уведомления в панели."
+  }
+}

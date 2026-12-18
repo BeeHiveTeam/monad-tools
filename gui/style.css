@@ -1236,3 +1236,20 @@ nav button {
   font-size: 13px;
   line-height: 1.5;
 }
+
+#toolsUpdate {
+  margin: 0 0 14px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  color: #b8c4db;
+  border-left: 3px solid #7988a6;
+  padding-inline-start: 12px;
+}
+#toolsUpdate summary { cursor: pointer; padding-block: 6px; }
+#toolsUpdate[data-severity="current"] { border-color: #46d9a2; }
+#toolsUpdate[data-severity="available"] { border-color: #77aaff; }
+#toolsUpdate[data-severity="recommended"] { border-color: #f8bb4b; }
+#toolsUpdate[data-severity="critical"] { border-color: #ff7575; color: #ffb4b4; }
+#toolsUpdate a { color: #c7baff; }
+#toolsUpdate code { color: #e7ebff; white-space: normal; }
+#toolsUpdate button { min-height: 44px; }

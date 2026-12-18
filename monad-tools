@@ -9,7 +9,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from ops import observe
+from ops import observe, self_update
 from ops.common import SERVICES, CHAINS, quantity, require, run
 from ops.upgrade import upgrade
 
@@ -41,11 +41,28 @@ def recovery(args):
 
 
 def main():
+    if sys.argv[1:] == ["--version"]:
+        print("Monad Tools", (ROOT / "VERSION").read_text().strip())
+        return 0
     if sys.argv[1:2] == ["gui"]:
+        self_update.lock()
         from gui.panel import serve
         return serve(sys.argv[2:])
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__,
+        epilog="Set MONAD_TOOLS_OFFLINE=1 to disable the Tools update feed.")
+    parser.add_argument("--version", action="store_true", help="print the local Monad Tools version")
     sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("self-update", allow_abbrev=False, help="check or switch signed Tools releases without changing the node",
+        epilog="Close the dashboard. Use a clean unprivileged Git clone. Updates detach HEAD and leave branches untouched.")
+    action = p.add_mutually_exclusive_group(required=True)
+    action.add_argument("--check", action="store_true")
+    action.add_argument("--changelog", action="store_true")
+    action.add_argument("--apply", action="store_true")
+    action.add_argument("--rollback", action="store_true")
+    p.add_argument("--confirm", metavar="X.Y.Z", help="required target version for changes")
+    p.add_argument("--bundle", type=Path, help="offline Git bundle containing the signed tag")
+    p.add_argument("--refresh", action="store_true", help="bypass the daily advisory cache once")
+    p.set_defaults(func=self_update.command)
     sub.add_parser("gui", help="local reports and optional isolated KVM maintenance")
     for cmd in ("install", "doctor"):
         sub.add_parser(cmd, help="delegate to the existing command (use --help)")
@@ -77,10 +94,17 @@ def main():
     p.add_argument("--release-dir", type=Path, help="signed announcement and public MF keys (required to apply)")
     p.set_defaults(func=upgrade)
     if sys.argv[1:2] in (["install"], ["doctor"]):
+        self_update.lock()
+        if sys.argv[1] == "install" and len(sys.argv) > 2 and "--help" not in sys.argv:
+            self_update.notice()
         script = "validator-setup/monad-validator-setup" if sys.argv[1] == "install" else "doctor/monad-doctor"
         argv = sys.argv[2:] or (["--help"] if sys.argv[1] == "install" else ["--quick"])
         return subprocess.run(["bash", str(ROOT / script), *argv]).returncode
     args = parser.parse_args()
+    changing = args.command == "self-update" and (args.apply or args.rollback)
+    self_update.lock(changing)
+    if args.command != "self-update":
+        self_update.notice()
     result = args.func(args)
     if isinstance(result, int):
         return result

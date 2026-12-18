@@ -128,7 +128,7 @@ class Policy(unittest.TestCase):
         with patch.object(observe, "run", side_effect=command), \
                 patch.object(observe, "read", return_value="monad_node_info 1"), \
                 patch.object(observe, "open", return_value=io.BytesIO(b'network_name="testnet"\n')), \
-                patch.object(observe.os, "lstat", return_value=SimpleNamespace(st_mode=stat.S_IFREG | mode)), \
+                patch.object(observe, "os", SimpleNamespace(lstat=lambda _: SimpleNamespace(st_mode=stat.S_IFREG | mode))), \
                 patch.object(sys, "argv", argv), redirect_stdout(buf):
             rc = entry["main"]()
         return rc, json.loads(buf.getvalue())

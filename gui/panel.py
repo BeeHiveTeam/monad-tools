@@ -13,6 +13,17 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from ops import updates
+
+
+def check_updates(server):
+    while True:
+        server.tools = updates.report()
+        if server.update_stop.wait(updates.DAY):
+            break
+
+
 STATIC = {
     "/": ("index.html", "text/html"),
     "/app.js": ("app.js", "text/javascript"),
@@ -199,7 +210,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(403)
         with lock:
             data = json.dumps(
-                dict(status, readOnly=self.server.transport is None)
+                dict(status, readOnly=self.server.transport is None, tools=getattr(self.server, "tools", None))
             ).encode()
         self.send(200, data, "application/json")
 
@@ -237,6 +248,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def serve(argv=None):
     parser = argparse.ArgumentParser(prog="monad-tools gui", description=__doc__, epilog=LOCAL_NOTICE)
+    parser.add_argument("--offline", action="store_true", help="disable the daily Monad Tools update feed")
     parser.add_argument(
         "transport", nargs="?", type=Path, help="private SSH adapter to the disposable lab VM"
     )
@@ -263,6 +275,12 @@ def serve(argv=None):
             "Use an unprivileged account and a private, operator-owned transport executable"
         )
     with LocalPanelServer((LOOPBACK, 0), Handler) as server:
+        server.tools = None
+        server.update_stop = threading.Event()
+        if args.offline or updates.offline():
+            server.tools = updates.report(disabled=True)
+        else:
+            threading.Thread(target=check_updates, args=(server,), daemon=True).start()
         server.transport = str(p) if p else None
         print(LOCAL_NOTICE, file=sys.stderr, flush=True)
         print(f"http://{LOOPBACK}:{server.server_port}/#{server.token}", flush=True)
@@ -270,6 +288,8 @@ def serve(argv=None):
             server.serve_forever()
         except KeyboardInterrupt:
             return 0
+        finally:
+            server.update_stop.set()
 
 
 if __name__ == "__main__":

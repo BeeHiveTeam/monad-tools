@@ -4,6 +4,8 @@ permissions:
   contents: read
 jobs:
   shell:
+    env:
+      MONAD_TOOLS_OFFLINE: "1"
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -21,6 +23,8 @@ jobs:
           python3 -B tests/test_ops.py
           /usr/bin/python3 -IB tests/test_security.py
           python3 -B -m unittest gui.test_gui
+          python3 -IB tests/test_updates.py
+          python3 -IB ops/sign_release.py
           node --check gui/app.js
           ./monad-tools --help
       - name: Scripts parse and pass shellcheck (errors)

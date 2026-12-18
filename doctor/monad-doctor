@@ -18,8 +18,7 @@
 # ([fullnode_raptorcast] and enable_publisher are present in validator templates too),
 # so this is declared, not guessed: undeclared yields WARN, never a silent pass.
 #
-# One-liner from internet:
-#   curl -fsSL https://raw.githubusercontent.com/BeeHiveTeam/monad-tools/main/doctor/monad-doctor | sudo bash
+# Use ./monad-tools doctor --quick from a reviewed, signed checkout.
 #
 # Exit codes:
 #   0  all checks passed (or only INFO/PASS)
@@ -2187,6 +2186,22 @@ run_section() {
   for fn in "$@"; do "$fn"; done
 }
 
+check_tools_inventory() {
+  local helper status detail line
+  if [[ -z ${BASH_SOURCE[0]:-} ]]; then
+    emit security tools.integrity SKIP "Use a complete Monad Tools checkout for integrity checks."
+    return
+  fi
+  helper="$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/../ops/updates.py"
+  if [[ -f "$helper" && -f "$(dirname -- "$helper")/../tools-release.json" ]] && line=$(python3 -IB "$helper" 2>/dev/null); then
+    read -r status detail <<< "$line"
+    case "$status" in
+      PASS|WARN|SKIP) emit security tools.integrity "$status" "$detail"; return ;;
+    esac
+  fi
+  emit security tools.integrity SKIP "Tools inventory unavailable. Review self-update --check."
+}
+
 main() {
   header
   run_section hardware  check_baremetal check_cpu check_ram check_disks check_iops
@@ -2194,7 +2209,7 @@ main() {
   run_section network   check_public_ip check_bandwidth check_ports_free check_firewall
   run_section security  check_ssh_hardening check_unattended_upgrades check_needrestart check_fail2ban \
                         check_rpc_exposure check_metrics_exposure check_iptables_udp_filter check_cve_2026_31431 \
-                        check_nvme_cli
+                        check_nvme_cli check_tools_inventory
   # MONAD section: if the monad package is not installed, only run
   # `check_monad_install` (which emits an INFO that this is a pre-flight
   # check) and skip every other node-specific check. There's nothing for

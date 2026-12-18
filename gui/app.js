@@ -84,6 +84,7 @@ function setLabels() {
 function useLanguage(next) {
   if ((next !== "en" && next !== "ru") || next === language) return;
   language = next;
+  renderTools();
   setLabels();
   if ($("#feedback").textContent) $("#feedback").textContent = tr("Invalid snapshot. Select up to 12 JSON files of up to 2 MiB each.", "Ошибка снимка. Выберите до 12 файлов JSON до 2 МиБ каждый.");
   draw();
@@ -647,6 +648,62 @@ function draw() {
     labView(logs);
 }
 window.addEventListener("resize", () => plot?.());
+// Only the authenticated server response can supply update information.
+let toolsReport = null, toolsTimer, deferred = "";
+function renderTools() {
+  const box = $("#toolsUpdate"), r = toolsReport;
+  if (!r) return;
+  const state = {
+    current: tr("Up to date", "Актуальная версия"),
+    available: tr("Update available", "Есть обновление"),
+    recommended: tr("Recommended update", "Рекомендуемое обновление"),
+    critical: tr("Critical update", "Критическое обновление"),
+    unknown: r.source === "offline" ? tr("Offline", "Автономный режим") :
+      tr("Latest version unknown", "Актуальная версия неизвестна"),
+  };
+  const changed = r.integrity !== "verified", critical = r.status === "critical";
+  const separate = ["different", "unknown"].includes(r.watchdog);
+  const hasUpdate = ["available", "recommended", "critical"].includes(r.status);
+  const postponed = deferred === r.latest && !critical && !changed && !separate;
+  const wasOpen = box.querySelector("details")?.open;
+  box.hidden = false;
+  box.dataset.severity = changed || critical ? "critical" : separate ? "recommended" : r.status;
+  const label = changed ? tr("Check local integrity", "Проверьте целостность") :
+    separate ? tr("Review watchdog copy", "Проверьте копию watchdog") : state[r.status];
+  box.innerHTML = "<details" + (wasOpen || (!postponed && (changed || separate || hasUpdate)) ? " open" : "") +
+    "><summary>Monad Tools " + esc(r.installed) + " · " + esc(label) +
+    (hasUpdate ? " → " + esc(r.latest) : "") + "</summary>" +
+    (changed ? "<p>" + tr("Unverified local files. Review before maintenance.", "Локальные файлы не проверены. Проверьте их перед обслуживанием.") +
+      " " + esc(r.changed.join(", ")) + "</p>" : "") +
+    (separate ? "<p>" + tr("Review /usr/local/bin/monad-watchdog separately.", "Отдельно проверьте /usr/local/bin/monad-watchdog.") + "</p>" : "") +
+    (hasUpdate ? "<p><strong>" + esc(state[r.status]) + "</strong> · " + esc(r.summary[language]) + "</p>" : "") +
+    (critical ? "<p>" + tr("Review before installation or recovery.", "Проверьте перед установкой или восстановлением.") + "</p>" : "") +
+    (r.source === "stale" ? "<p>" + tr("The feed is unavailable. Check again later.", "Источник недоступен. Повторите проверку позже.") + "</p>" : "") +
+    (r.checked ? "<p>" + tr("Last attempt", "Последняя попытка") + " · " + esc(new Date(r.checked * 1000).toLocaleString(language)) + "</p>" : "") +
+    (hasUpdate ? '<a target="_blank" rel="noreferrer noopener" href="https://github.com/BeeHiveTeam/monad-tools/releases/tag/v' +
+      esc(r.latest) + '">' + tr("View release", "Открыть релиз") + "</a>" : "") +
+    "<p>" + tr("Review in the terminal", "Проверка в терминале") + " · <code>./monad-tools self-update --check</code></p>" +
+    (hasUpdate && !changed ? "<p>" + tr("Close the dashboard before running", "Сначала закройте панель и выполните") +
+      " <code>./monad-tools self-update --apply --confirm " + esc(r.latest) + "</code></p>" : "") +
+    (hasUpdate && !critical && !changed && !separate ? '<button id="toolsLater">' +
+      tr("Remind me later", "Напомнить позже") + "</button>" : "") + "</details>";
+}
+
+function receiveTools(report) {
+  if (JSON.stringify(report) !== JSON.stringify(toolsReport)) {
+    toolsReport = report;
+    renderTools();
+  }
+  clearTimeout(toolsTimer);
+  toolsTimer = setTimeout(async () => {
+    try {
+      const res = await fetch("/api", { headers });
+      if (res.ok) receiveTools((await res.json()).tools);
+      else if (res.status === 403) setAccess(false);
+    } catch { /* Keep reports usable offline. */ }
+  }, report ? 3600000 : 2500);
+}
+
 async function poll() {
   const res = await fetch("/api", { headers });
   if (res.status === 403) setAccess(false);
@@ -654,6 +711,7 @@ async function poll() {
   const j = await res.json();
   if (typeof j.readOnly !== "boolean") throw Error();
   setAccess(true);
+  if ("tools" in j) receiveTools(j.tools);
   readOnly = j.readOnly === true;
   if (j.revision !== revision || busy !== j.busy) {
     stale = !!j.error;
@@ -705,6 +763,12 @@ document.onclick = (e) => {
   if (!b || b.disabled) return;
   if (b.dataset.language) return chooseLanguage(b.dataset.language);
   const a = b.id;
+  if (a === "toolsLater") {
+    deferred = toolsReport.latest;
+    $("#toolsUpdate details").open = false;
+    setTimeout(() => { deferred = ""; renderTools(); }, 3600000);
+    return;
+  }
   if (a === "toggle") {
     b.setAttribute("aria-expanded", document.body.classList.toggle("open"));
     return;
@@ -746,7 +810,8 @@ document.onclick = (e) => {
   if (!warnings[a]) return start(a).catch(failed);
   chosen = a;
   $("#title").textContent = verbs[a];
-  $("#warning").textContent = warnings[a];
+  $("#warning").textContent = (toolsReport?.status === "critical" ?
+    tr("Critical Tools update available. Review before continuing. ", "Есть критическое обновление инструментов. Проверьте его перед продолжением. ") : "") + warnings[a];
   $("#phraseText").textContent = a.toUpperCase() + " " + (a === "install" ? home + " " + db : d.serial);
   $("#phrase").value = "";
   $("#accept").disabled = true;

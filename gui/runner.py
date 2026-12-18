@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 from ops.common import CONFIG, PACKAGES, SERVICES, run, versions
 from ops.upgrade import config_ok, stopped
 from gui.release import BASE, RELEASE
-from ops import volumes
+from ops import volumes, self_update
 
 STORE = Path("/var/lib/monad-gui")
 LOCK_FDS = ()
@@ -531,6 +531,7 @@ def main():
         DEBIAN_FRONTEND="noninteractive",
     )
     check_lab()
+    self_update.lock()
     STORE.mkdir(mode=0o700, exist_ok=True)
     need(
         not STORE.is_symlink() and STORE.stat().st_uid == 0 and not STORE.stat().st_mode & 0o077,
