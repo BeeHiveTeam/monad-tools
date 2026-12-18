@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="ru">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>Monad Tools · Панель управления</title>
+    <title>Monad Tools · Local dashboard</title>
     <link rel="stylesheet" href="/style.css" />
     <script defer src="/app.js"></script>
   </head>
@@ -21,17 +21,21 @@
           /></svg
         >Monad <b>Tools</b>
       </div>
-      <button id="toggle" aria-controls="sections" aria-expanded="false">Разделы ☰</button>
-      <nav id="sections" aria-label="Разделы"></nav>
+      <div id="languages" role="group" aria-label="Language">
+        <button type="button" data-language="en" lang="en" aria-label="English" aria-pressed="true">EN</button>
+        <button type="button" data-language="ru" lang="ru" aria-label="Русский" aria-pressed="false">RU</button>
+      </div>
+      <button id="toggle" aria-controls="sections" aria-expanded="false" aria-label="Sections"><span id="menuLabel">Menu</span> ☰</button>
+      <nav id="sections" aria-label="Sections"></nav>
       <div class="bottom" id="mode"></div>
     </aside>
     <main>
       <header>
-        <select id="source" aria-label="Источник данных"></select>
+        <select id="source" aria-label="Data source"></select>
         <span class="pill" id="network"></span><time id="time"></time>
         <input id="files" type="file" accept=".json,application/json" multiple hidden />
-        <button id="load">Открыть JSON</button>
-        <button id="sync">Обновить данные</button>
+        <button id="load">Open JSON</button>
+        <button id="sync">Refresh data</button>
       </header>
       <p id="feedback" role="alert"></p>
       <div id="notice" role="status"></div>
@@ -40,11 +44,11 @@
     <dialog>
       <h2 id="title"></h2>
       <p id="warning"></p>
-      <label for="phrase">Для подтверждения введите</label><code id="phraseText"></code
+      <label for="phrase">To confirm, type</label><code id="phraseText"></code
       ><input id="phrase" autocomplete="off" spellcheck="false" />
       <div class="actions">
-        <button id="cancel">Отмена</button
-        ><button id="accept" class="primary" disabled>Подтвердить</button>
+        <button id="cancel">Cancel</button
+        ><button id="accept" class="primary" disabled>Confirm</button>
       </div>
     </dialog>
   </body>

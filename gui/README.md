@@ -13,6 +13,8 @@ python3 -IB gui/snapshot.py --network testnet --node --name Archive --out monad-
 
 The dashboard supports up to 12 files of at most 2 MiB each. A validator report provides VDP data. A full node report includes selected RPC history probes. Missing samples are left empty. To rehearse changes, use the separate lab source described below. No command or device selection is taken from an imported report.
 
+Use **EN** or **RU** to change the dashboard language. It starts in English regardless of browser locale. When browser storage is available, the dashboard remembers your selection for this origin. Switching languages keeps the open snapshots, filters and disk selection in memory. The language setting does not change commands or confirmation phrases.
+
 ## Isolated KVM rehearsal
 
 This build exercises installation, a pinned offline package change and local recovery on a disposable Ubuntu 24.04 guest. It cannot administer an existing production node. It never enables BFT, execution or RPC, takes a validator key, or joins a network. The browser sees structured status and a history of the last 40 operations.

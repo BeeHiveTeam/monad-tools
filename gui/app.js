@@ -1,24 +1,104 @@
 "use strict";
 const $ = (s) => document.querySelector(s);
 const esc = (x) => String(x ?? "—").replace(/[<>&"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
+const languageKey = "monad-tools.language.v1";
+let language = "en";
+try {
+  if (localStorage.getItem(languageKey) === "ru") language = "ru";
+} catch {
+  // Browser policies can disable storage, including in a sandboxed frame.
+}
+const tr = (english, russian) => language === "ru" ? russian : english;
+let pages, verbs, past, warnings, groups;
+function setLabels() {
+  pages = {
+    home: tr("Overview", "Обзор"),
+    perf: tr("Performance", "Эффективность"),
+    network: tr("Network & peers", "Сеть и пиры"),
+    vdp: tr("VDP program", "Программа VDP"),
+    history: tr("RPC history", "История RPC"),
+    doctor: "Monad Doctor",
+    security: tr("Security", "Безопасность"),
+    install: tr("Installation", "Установка"),
+    upgrade: tr("Upgrade", "Обновление"),
+    recovery: tr("Recovery", "Восстановление"),
+    journal: tr("Activity log", "Журнал"),
+  };
+  verbs = {
+    plan: tr("Dry run", "Пробный запуск"),
+    install: tr("Install", "Установить"),
+    check: tr("Verify release", "Проверить релиз"),
+    apply: tr("Install upgrade", "Установить обновление"),
+    rollback: tr("Roll back packages", "Откатить версии"),
+    diagnose: tr("Diagnostics", "Диагностика"),
+    backup: tr("Create backup", "Создать копию"),
+    restore: tr("Restore", "Восстановить"),
+    verify: tr("Verify backup", "Проверить копию"),
+  };
+  past = {
+    plan: tr("Dry run", "Пробный запуск"),
+    install: tr("Full node installation", "Установка Full Node"),
+    check: tr("MF-22 verification", "Проверка MF-22"),
+    apply: tr("Package upgrade", "Обновление пакетов"),
+    rollback: tr("Package rollback", "Откат пакетов"),
+    backup: tr("TrieDB and node.toml backup", "Копия TrieDB и node.toml"),
+    restore: tr("Restore from backup", "Восстановление из копии"),
+    verify: tr("Archive verification", "Проверка архива"),
+    diagnose: tr("Diagnostics", "Диагностика"),
+  };
+  warnings = {
+    install:
+      tr("The lab will partition an empty virtual disk and install the initial package pair. The lab allows exceptions to bare-metal hardware requirements.", "Будет размечен пустой виртуальный диск и установлена исходная пара пакетов. В лаборатории допускается пропуск требований к физическому серверу."),
+    apply: tr("The previous packages and configuration will be saved. Services will remain stopped.", "Будут сохранены прежние пакеты и конфигурация. Службы останутся остановлены."),
+    rollback: tr("Both packages will revert to their previous versions. Rollback is unavailable after activation.", "Будут возвращены предыдущие версии обоих пакетов. После активации откат заблокирован."),
+    backup: tr("The lab will save a local snapshot of the TrieDB partition and configuration. Keys are excluded.", "Будет создан локальный снимок раздела TrieDB и конфигурации. Ключи не копируются."),
+    restore:
+      tr("The verified backup will replace the target partition and node.toml. You will lose all changes made after the snapshot.", "Данные целевого раздела и node.toml будут восстановлены из проверенной копии. Изменения после снимка будут потеряны."),
+  };
+  groups = { home: tr("Monitoring", "Мониторинг"), doctor: tr("Diagnostics", "Диагностика"), install: tr("Maintenance", "Обслуживание"), journal: tr("Events", "События") };
+  document.documentElement.lang = language;
+  for (const button of document.querySelectorAll("[data-language]"))
+    button.setAttribute("aria-pressed", String(button.dataset.language === language));
+  $("#languages").setAttribute("aria-label", tr("Language", "Язык"));
+  $("#toggle").setAttribute("aria-label", tr("Sections", "Разделы"));
+  $("#menuLabel").textContent = tr("Menu", "Разделы");
+  $("#sections").setAttribute("aria-label", tr("Sections", "Разделы"));
+  $("#source").setAttribute("aria-label", tr("Data source", "Источник данных"));
+  document.title = tr("Monad Tools · Local dashboard", "Monad Tools · Панель управления");
+  $("#load").textContent = tr("Open JSON", "Открыть JSON");
+  $("#sync").textContent = tr("Refresh data", "Обновить данные");
+  $('label[for="phrase"]').textContent = tr("To confirm, type", "Для подтверждения введите");
+  $("#cancel").textContent = tr("Cancel", "Отмена");
+  $("#accept").textContent = tr("Confirm", "Подтвердить");
+
+}
+function useLanguage(next) {
+  if ((next !== "en" && next !== "ru") || next === language) return;
+  language = next;
+  setLabels();
+  if ($("#feedback").textContent) $("#feedback").textContent = tr("Invalid snapshot. Select up to 12 JSON files of up to 2 MiB each.", "Ошибка снимка. Выберите до 12 файлов JSON до 2 МиБ каждый.");
+  draw();
+}
+function chooseLanguage(next) {
+  if (next !== "en" && next !== "ru") return;
+  try {
+    localStorage.setItem(languageKey, next);
+  } catch {
+    // Continue with the in-memory selection.
+  }
+
+  useLanguage(next);
+}
+setLabels();
+
+
+
 const time = (t) => new Date(t * 1000).toISOString().slice(11, 19) + " UTC";
 const key = location.hash.slice(1) || sessionStorage.getItem("access");
 history.replaceState(null, "", "/");
 if (key) sessionStorage.setItem("access", key);
 const headers = { Authorization: "Bearer " + key, "Content-Type": "application/json" };
-const pages = {
-  home: "Обзор",
-  perf: "Эффективность",
-  network: "Сеть и пиры",
-  vdp: "Программа VDP",
-  history: "История RPC",
-  doctor: "Monad Doctor",
-  security: "Безопасность",
-  install: "Установка",
-  upgrade: "Обновление",
-  recovery: "Восстановление",
-  journal: "Журнал",
-};
+
 const paths = {
   history: "M3 7q0-4 9-4t9 4v10q0 4-9 4t-9-4z M3 7q0 4 9 4t9-4M3 12q0 4 9 4t9-4",
   home: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
@@ -42,37 +122,9 @@ const paths = {
   rpc: "M3 4h18v6H3z M3 14h18v6H3z M6 7h1m-1 10h1",
 };
 const glyph = { ...paths, journal: paths.time };
-const verbs = {
-  plan: "Пробный запуск",
-  install: "Установить",
-  check: "Проверить релиз",
-  apply: "Установить обновление",
-  rollback: "Откатить версии",
-  diagnose: "Диагностика",
-  backup: "Создать копию",
-  restore: "Восстановить",
-  verify: "Проверить копию",
-};
-const past = {
-  plan: "Пробный запуск",
-  install: "Установка Full Node",
-  check: "Проверка MF-22",
-  apply: "Обновление пакетов",
-  rollback: "Откат пакетов",
-  backup: "Копия TrieDB и node.toml",
-  restore: "Восстановление из копии",
-  verify: "Проверка архива",
-  diagnose: "Диагностика",
-};
-const warnings = {
-  install:
-    "Будет размечен пустой виртуальный диск и установлена исходная пара пакетов. В лаборатории допускается пропуск требований к физическому серверу.",
-  apply: "Будут сохранены прежние пакеты и конфигурация. Службы останутся остановлены.",
-  rollback: "Будут возвращены предыдущие версии обоих пакетов. После активации откат заблокирован.",
-  backup: "Будет создан локальный снимок раздела TrieDB и конфигурации. Ключи не копируются.",
-  restore:
-    "Данные целевого раздела и node.toml будут восстановлены из проверенной копии. Изменения после снимка будут потеряны.",
-};
+
+
+
 let home = "",
   db = "",
   stale = false;
@@ -132,9 +184,9 @@ function installation() {
     home = p.layout.home;
     db = p.layout.db;
   }
-  const label = (x) => x.serial + " · " + x.size + " ГиБ · " + x.name;
-  const homeChoices = { "": "Выберите диск", system: "Системный раздел · без разметки" };
-  const dbChoices = { "": "Выберите диск TrieDB" };
+  const label = (x) => x.serial + " · " + x.size + tr(" GiB · ", " ГиБ · ") + x.name;
+  const homeChoices = { "": tr("Select a disk", "Выберите диск"), system: tr("System volume · keep partitions", "Системный раздел · без разметки") };
+  const dbChoices = { "": tr("Select a TrieDB disk", "Выберите диск TrieDB") };
   for (const opt of physical) {
     if ((opt.free && opt.serial !== db) || opt.serial === home) homeChoices[opt.serial] = label(opt);
     if (
@@ -153,66 +205,66 @@ function installation() {
       p.layout?.db === db &&
       complete,
     ready = ((ok && !d.pending) || partial) && net === "testnet" && role === "full";
-  verbs.install = partial ? "Завершить установку" : "Установить";
+  verbs.install = partial ? tr("Finish installation", "Завершить установку") : tr("Install", "Установить");
   warnings.install =
-    "ВМ подготовит " +
+    tr("The VM will prepare ", "ВМ подготовит ") +
     (home === "system"
-      ? "каталог узла на системном разделе без переразметки"
-      : "ext4 для /home/monad на " + home) +
-    " и раздел TrieDB на " +
+      ? tr("the node directory on the existing system volume", "каталог узла на системном разделе без переразметки")
+      : tr("ext4 for /home/monad on ", "ext4 для /home/monad на ") + home) +
+    tr(" and a TrieDB partition on ", " и раздел TrieDB на ") +
     db +
-    ". Выбранные пустые NVMe будут размечены. Запуск служб отключён.";
+    tr(". The selected empty NVMe drives will be partitioned. Service startup is disabled.", ". Выбранные пустые NVMe будут размечены. Запуск служб отключён.");
   if (partial)
     warnings.install =
-      "Повторно проверить существующую TrieDB и завершить настройку. Разметка и форматирование выключены.";
+      tr("Recheck the existing TrieDB and finish setup. Partitioning and formatting are disabled.", "Повторно проверить существующую TrieDB и завершить настройку. Разметка и форматирование выключены.");
   return (
     group(
       box(
-        "Профиль установки",
+        tr("Installation profile", "Профиль установки"),
         '<div class="fields">' +
-          pick("net", "Сеть", { testnet: "Testnet", mainnet: "Mainnet" }, net) +
-          pick("role", "Роль", { full: "Full Node", validator: "Validator" }, role) +
+          pick("net", tr("Network", "Сеть"), { testnet: "Testnet", mainnet: "Mainnet" }, net) +
+          pick("role", tr("Role", "Роль"), { full: "Full Node", validator: "Validator" }, role) +
           "</div>" +
           row(
-            "Пакеты " + (d.part ? "на диске" : "для теста"),
+            tr("Packages ", "Пакеты ") + (d.part ? tr("on disk", "на диске") : tr("for testing", "для теста")),
             d.part ? pair(d.installed) : "0.17.0 / 0.1.0",
           ) +
-          row("Системный раздел", d.free + " ГиБ свободно") +
-          row("Виртуальная машина", d.cpu + " vCPU · " + d.ram + " ГиБ") +
-          row("Запуск служб", "Отключён") +
-          "<p>Только Testnet Full Node. Для других профилей доступен пробный запуск. Ключи не создаются.</p>",
+          row(tr("System volume", "Системный раздел"), d.free + tr(" GiB free", " ГиБ свободно")) +
+          row(tr("Virtual machine", "Виртуальная машина"), d.cpu + " vCPU · " + d.ram + tr(" GiB", " ГиБ")) +
+          row(tr("Service startup", "Запуск служб"), tr("Disabled", "Отключён")) +
+          tr("<p>Installation is available for Testnet full nodes only. Other profiles support dry runs. No keys are generated.</p>", "<p>Только Testnet Full Node. Для других профилей доступен пробный запуск. Ключи не создаются.</p>"),
       ),
       box(
-        "Размещение данных",
-        pick("home", "Каталог узла · /home/monad", homeChoices, home) +
-          pick("db", "База данных · TrieDB", dbChoices, db) +
-          "<p>Пакеты APT остаются в Ubuntu. Для базы нужен отдельный NVMe. Диски с данными и контрольный диск исключены.</p>",
+        tr("Storage layout", "Размещение данных"),
+        pick("home", tr("Node directory · /home/monad", "Каталог узла · /home/monad"), homeChoices, home) +
+          pick("db", tr("Database · TrieDB", "База данных · TrieDB"), dbChoices, db) +
+          tr("<p>APT packages stay on Ubuntu. TrieDB needs a separate NVMe drive. Disks with data and the control disk are excluded.</p>", "<p>Пакеты APT остаются в Ubuntu. Для базы нужен отдельный NVMe. Диски с данными и контрольный диск исключены.</p>"),
       ),
     ) +
     box(
-      "Подготовка и проверка",
+      tr("Preflight checks", "Подготовка и проверка"),
       row(
         "Monad Doctor",
-        p ? esc(p.checks) + " проверок · " + esc(p.fails) + " не пройдено" : "Ожидает проверки",
+        p ? esc(p.checks) + tr(" checks · ", " проверок · ") + esc(p.fails) + tr(" failed", " не пройдено") : tr("Awaiting checks", "Ожидает проверки"),
       ) +
-        row("Пробный запуск", ok || (d.part && p) ? badge("Пройден", "good") : "Требуется") +
+        row(tr("Dry run", "Пробный запуск"), ok || (d.part && p) ? badge(tr("Passed", "Пройден"), "good") : tr("Required", "Требуется")) +
         row(
-          "Состояние",
+          tr("Status", "Состояние"),
           d.pending !== "install" &&
             d.part &&
             d.config &&
             d.history.some((h) => h.action === "install" && h.ok)
-            ? badge("Установлено", "good")
+            ? badge(tr("Installed", "Установлено"), "good")
             : d.part
-              ? badge("Проверить установку", "warn")
-              : "До установки",
+              ? badge(tr("Check installation", "Проверить установку"), "warn")
+              : tr("Not installed", "До установки"),
         ) +
         (p?.codes?.length ? "<p>" + esc(p.codes.join(" · ")) + "</p>" : "") +
-        "<p>На стенде разрешены виртуализация и ограниченные ресурсы. Сетевая синхронизация отключена.</p>" +
+        tr("<p>The lab allows virtualization and reduced resources. Network sync is disabled.</p>", "<p>На стенде разрешены виртуализация и ограниченные ресурсы. Сетевая синхронизация отключена.</p>") +
         actions(
           btn("plan", !ready && !d.part, !d.part && complete),
           btn("install", ready, ready),
-          d.part ? go("upgrade", "К обновлению") : "",
+          d.part ? go("upgrade", tr("Continue to upgrade", "К обновлению")) : "",
         ),
     )
   );
@@ -224,8 +276,8 @@ function upgrade() {
   return (
     group(
       box(
-        "Версии пакетов",
-        '<div class="versions"><span>Пакет</span><span>Сейчас</span><span>Цель MF</span>' +
+        tr("Package versions", "Версии пакетов"),
+        tr("<div class=\"versions\"><span>Package</span><span>Current</span><span>MF target</span>", "<div class=\"versions\"><span>Пакет</span><span>Сейчас</span><span>Цель MF</span>") +
           ["monad", "monad-services"]
             .map(
               (k) =>
@@ -239,85 +291,85 @@ function upgrade() {
             )
             .join("") +
           "</div>" +
-          "<p>Оба пакета обновляются вместе. До запуска служб можно вернуть предыдущие версии.</p>",
+          tr("<p>Both packages are upgraded together. You can roll back before starting the services.</p>", "<p>Оба пакета обновляются вместе. До запуска служб можно вернуть предыдущие версии.</p>"),
       ),
       box(
-        "Подлинность релиза",
-        row("Анонс", "MF-22 · Testnet") +
-          row("Подписи GPG", r ? badge(r.signers.length + " проверены", "good") : "Ожидают проверки") +
-          row("Подписанты", r ? esc(r.signers.join(" · ")) : "—") +
-          row("Проверено", r ? time(r.at) : "—"),
+        tr("Release verification", "Подлинность релиза"),
+        row(tr("Announcement", "Анонс"), "MF-22 · Testnet") +
+          row(tr("GPG signatures", "Подписи GPG"), r ? badge(r.signers.length + tr(" verified", " проверены"), "good") : tr("Pending verification", "Ожидают проверки")) +
+          row(tr("Signers", "Подписанты"), r ? esc(r.signers.join(" · ")) : "—") +
+          row(tr("Verified", "Проверено"), r ? time(r.at) : "—"),
       ),
     ) +
     box(
-      "Управление обновлением",
+      tr("Upgrade controls", "Управление обновлением"),
       row(
-        "Предварительная проверка",
+        tr("Preflight check", "Предварительная проверка"),
         r
           ? r.blockers.length
-            ? badge("Есть замечания", "warn")
-            : badge("Пройдена", "good")
-          : "Требуется",
+            ? badge(tr("Review required", "Есть замечания"), "warn")
+            : badge(tr("Passed", "Пройдена"), "good")
+          : tr("Required", "Требуется"),
       ) +
         (r?.blockers || []).map((x) => "<p>" + esc(x) + "</p>").join("") +
         row(
-          "Операция",
+          tr("Operation", "Операция"),
           c?.phase === "rolled_back"
-            ? "Выполнен откат"
+            ? tr("Rolled back", "Выполнен откат")
             : same
-              ? "Целевые версии установлены"
-              : "До обновления",
+              ? tr("Target versions installed", "Целевые версии установлены")
+              : tr("Not upgraded", "До обновления"),
         ) +
-        row("Резервная копия", c ? esc(c.run_id) : "Создаётся перед заменой") +
-        "<p>Сетевые службы заблокированы в ВМ. После обновления пакеты остаются без активации.</p>" +
+        row(tr("Backup", "Резервная копия"), c ? esc(c.run_id) : tr("Created before upgrade", "Создаётся перед заменой")) +
+        tr("<p>Network services are blocked in the VM. Upgraded packages remain inactive.</p>", "<p>Сетевые службы заблокированы в ВМ. После обновления пакеты остаются без активации.</p>") +
         actions(
           btn("check", !r, !!d.part),
           btn("apply", true, !!r && !same && !r.blockers.length),
           btn("rollback", false, same && c?.phase === "pending"),
-          same ? go("recovery", "К восстановлению") : "",
+          same ? go("recovery", tr("Continue to recovery", "К восстановлению")) : "",
         ),
     )
   );
 }
 function recovery() {
-  verbs.restore = d.pending === "restore" ? "Продолжить восстановление" : "Восстановить";
+  verbs.restore = d.pending === "restore" ? tr("Resume restore", "Продолжить восстановление") : tr("Restore", "Восстановить");
   const im = d.image,
     g = d.pending === "restore" ? null : d.diagnosis;
   return (
     group(
       box(
-        "Службы ВМ",
+        tr("VM services", "Службы ВМ"),
         Object.entries(d.units)
-          .map(([k, v]) => row(esc(k), badge(v === "inactive" ? "Остановлена" : v)))
+          .map(([k, v]) => row(esc(k), badge(v === "inactive" ? tr("Stopped", "Остановлена") : v)))
           .join("") +
-          "<p>Консенсус отключён. " +
-          (g?.local != null ? "Блок " + esc(g.local) : "Нет локального RPC для сравнения высот.") +
+          tr("<p>Consensus is disabled. ", "<p>Консенсус отключён. ") +
+          (g?.local != null ? tr("Block ", "Блок ") + esc(g.local) : tr("Local RPC is unavailable for comparing block heights.", "Нет локального RPC для сравнения высот.")) +
           "</p>",
       ),
       box(
-        "Диагностика",
-        row("Раздел TrieDB", d.part ? "Подключён" : "Нет") +
-          row("Файл node.toml", d.config ? "На диске" : "Отсутствует") +
+        tr("Diagnostics", "Диагностика"),
+        row(tr("TrieDB partition", "Раздел TrieDB"), d.part ? tr("Mounted", "Подключён") : tr("No", "Нет")) +
+          row(tr("node.toml file", "Файл node.toml"), d.config ? tr("On disk", "На диске") : tr("Missing", "Отсутствует")) +
           row(
-            "Проверка базы и настроек",
-            g ? badge(g.ok ? "Пройдена" : "Ошибка", g.ok ? "good" : "warn") : "Не запускалась",
+            tr("Database and configuration check", "Проверка базы и настроек"),
+            g ? badge(g.ok ? tr("Passed", "Пройдена") : tr("Failed", "Ошибка"), g.ok ? "good" : "warn") : tr("Not run", "Не запускалась"),
           ) +
           actions(btn("diagnose", !im)),
       ),
     ) +
     box(
-      "Локальная копия",
-      row("Состав", "Раздел TrieDB + node.toml") +
+      tr("Local backup", "Локальная копия"),
+      row(tr("Contents", "Состав"), tr("TrieDB partition + node.toml", "Раздел TrieDB + node.toml")) +
         (d.pending !== "restore" && d.restored
           ? row(
-              "Последнее восстановление",
-              badge("Сверено · " + d.restored.count + " бл. по 4 МиБ", "good"),
+              tr("Last restore", "Последнее восстановление"),
+              badge(tr("Verified · ", "Сверено · ") + d.restored.count + tr(" × 4 MiB", " бл. по 4 МиБ"), "good"),
             )
           : "") +
         (im
-          ? row("Образ", esc(im.serial) + " · " + time(im.at)) +
+          ? row(tr("Image", "Образ"), esc(im.serial) + " · " + time(im.at)) +
             row(
-              "SHA-256 раздела",
+              tr("Partition SHA-256", "SHA-256 раздела"),
               '<code title="' +
                 esc(im.sha) +
                 '">' +
@@ -327,7 +379,7 @@ function recovery() {
                 "</code>",
             )
           : "") +
-        "<p>Перед записью проверяются контрольные суммы, идентификатор раздела и версии пакетов. Службы не запускаются.</p>" +
+        tr("<p>Checksums, partition ID and package versions are checked before writing. Services stay stopped.</p>", "<p>Перед записью проверяются контрольные суммы, идентификатор раздела и версии пакетов. Службы не запускаются.</p>") +
         actions(
           btn("backup", !im, !!d.part && !im && d.installed.monad === "0.17.1"),
           btn("verify", false, !!im),
@@ -337,73 +389,73 @@ function recovery() {
   );
 }
 let readOnly = false;
-const reports = [],
-  groups = { home: "Мониторинг", doctor: "Диагностика", install: "Обслуживание", journal: "События" };
+const reports = [];
+
 let source = 0,
   period = 6,
   filter = "ALL",
   plot = null;
 const report = () => reports[source - 1];
 const dateTime = (t) =>
-  new Date(t * 1000).toLocaleString("ru-RU", {
+  new Date(t * 1000).toLocaleString(tr("en-US", "ru-RU"), {
     timeZone: "UTC",
     dateStyle: "short",
     timeStyle: "short",
   }) + " UTC";
-const labName = () => "ВМ " + (d?.lab || d?.serial?.match(/[0-9]{4}$/)?.[0] || "KVM") + " · Лаборатория";
+const labName = () => tr("VM ", "ВМ ") + (d?.lab || d?.serial?.match(/[0-9]{4}$/)?.[0] || "KVM") + tr(" · Lab", " · Лаборатория");
 function labView(logs) {
   const list = box(
-    page === "journal" ? "Операции на ВМ" : "Последние операции",
-    logs || "<p>Операций пока нет.</p>",
+    page === "journal" ? tr("VM activity", "Операции на ВМ") : tr("Recent activity", "Последние операции"),
+    logs || tr("<p>No activity yet.</p>", "<p>Операций пока нет.</p>"),
   );
   if (page === "journal") return list;
   if (["install", "upgrade", "recovery"].includes(page))
     return { install: installation, upgrade, recovery }[page]() + list;
   const machine = box(
-    "Конфигурация",
-    row("Профиль", "Testnet · Full Node") +
-      row("Процессор и память", d.cpu + " vCPU · " + d.ram + " ГиБ") +
-      row("Свободно в системе", d.free + " ГиБ") +
-      row("Пакеты", pair(d.installed)) +
-      actions(go("upgrade", "Версии и обновления")),
+    tr("Configuration", "Конфигурация"),
+    row(tr("Profile", "Профиль"), "Testnet · Full Node") +
+      row(tr("CPU and memory", "Процессор и память"), d.cpu + " vCPU · " + d.ram + tr(" GiB", " ГиБ")) +
+      row(tr("Free on system volume", "Свободно в системе"), d.free + tr(" GiB", " ГиБ")) +
+      row(tr("Packages", "Пакеты"), pair(d.installed)) +
+      actions(go("upgrade", tr("Versions and upgrades", "Версии и обновления"))),
   );
   const services = box(
-    "Службы в изоляции",
+    tr("Isolated services", "Службы в изоляции"),
     Object.entries(d.units)
-      .map(([k, v]) => row(esc(k), badge(v === "inactive" ? "Остановлена" : v)))
-      .join("") + "<p>Синхронизация и участие в консенсусе на стенде отключены.</p>",
+      .map(([k, v]) => row(esc(k), badge(v === "inactive" ? tr("Stopped", "Остановлена") : v)))
+      .join("") + tr("<p>Sync and consensus participation are disabled in the lab.</p>", "<p>Синхронизация и участие в консенсусе на стенде отключены.</p>"),
   );
   const disks = box(
-    "Диски",
+    tr("Drives", "Диски"),
     d.options
       .map((x) =>
         row(
           esc(x.serial),
           esc(x.size) +
-            " ГиБ · " +
+            tr(" GiB · ", " ГиБ · ") +
             (x.serial === d.serial
               ? "TrieDB"
               : x.serial === d.home
                 ? "/home/monad"
                 : x.free
-                  ? "свободен"
-                  : "занят"),
+                  ? tr("free", "свободен")
+                  : tr("in use", "занят")),
         ),
       )
-      .join("") + actions(go("install", "Размещение данных")),
+      .join("") + actions(go("install", tr("Storage layout", "Размещение данных"))),
   );
   if (page === "home") return group(machine, services) + disks + list;
   if (page === "doctor")
     return (
       group(
         box(
-          "Предварительная диагностика",
-          row("Проверки", esc(d.plan?.checks)) +
-            row("Не пройдено", esc(d.plan?.fails)) +
+          tr("Preflight diagnostics", "Предварительная диагностика"),
+          row(tr("Checks", "Проверки"), esc(d.plan?.checks)) +
+            row(tr("Failed", "Не пройдено"), esc(d.plan?.fails)) +
             "<p>" +
-            esc(d.plan?.codes?.join(" · ") || "Выполните пробный запуск в разделе установки.") +
+            esc(d.plan?.codes?.join(" · ") || tr("Start with a dry run under Installation.", "Выполните пробный запуск в разделе установки.")) +
             "</p>" +
-            actions(go("install", "Профиль установки")),
+            actions(go("install", tr("Installation profile", "Профиль установки"))),
         ),
         machine,
       ) + links()
@@ -413,11 +465,11 @@ function labView(logs) {
       group(
         services,
         box(
-          "Защита стенда",
-          row("Конфигурация", d.config ? "На диске" : "Нет файла") +
-            row("Профиль", "Без ключей валидатора") +
-            row("Запуск служб", "Заблокирован") +
-            row("Доступ", "Локальный сеанс · SSH"),
+          tr("Lab safeguards", "Защита стенда"),
+          row(tr("Configuration", "Конфигурация"), d.config ? tr("On disk", "На диске") : tr("No file", "Нет файла")) +
+            row(tr("Profile", "Профиль"), tr("No validator keys", "Без ключей валидатора")) +
+            row(tr("Service startup", "Запуск служб"), tr("Blocked", "Заблокирован")) +
+            row(tr("Access", "Доступ"), tr("Local session · SSH", "Локальный сеанс · SSH")),
         ),
       ) + links()
     );
@@ -425,12 +477,12 @@ function labView(logs) {
 }
 function links() {
   return box(
-    "Выберите снимок для анализа",
+    tr("Select a snapshot to inspect", "Выберите снимок для анализа"),
     "<p>" +
       ({
-        history: "История запросов доступна в снимке Full Node.",
-        vdp: "Данные VDP доступны в снимке валидатора.",
-      }[page] || "Загрузите JSON со снимком узла. Данные обрабатываются только в этом окне.") +
+        history: tr("RPC history is available in the full node snapshot.", "История запросов доступна в снимке Full Node."),
+        vdp: tr("VDP data is available in the validator snapshot.", "Данные VDP доступны в снимке валидатора."),
+      }[page] || tr("Load a node snapshot in JSON format. Processing stays in this browser.", "Загрузите JSON со снимком узла. Данные обрабатываются только в этом окне.")) +
       "</p>" +
       actions(
         ...reports.map((r, i) =>
@@ -438,7 +490,7 @@ function links() {
             ? ""
             : '<button data-source="' + (i + 1) + '">' + esc(r.name) + " →</button>",
         ),
-        '<button id="importData">Открыть JSON</button>',
+        tr("<button id=\"importData\">Open JSON</button>", "<button id=\"importData\">Открыть JSON</button>"),
       ),
   );
 }
@@ -460,22 +512,22 @@ function draw() {
   plot = null;
   const x = report();
   $("#source").innerHTML = [
-    readOnly ? "Снимки узлов" : labName(),
+    readOnly ? tr("Node snapshots", "Снимки узлов") : labName(),
     ...reports.map((y) => y.name + (y.id ? " #" + y.id : "")),
   ]
     .map((l, i) => '<option value="' + i + '">' + esc(l) + "</option>")
     .join("");
   $("#source").value = source;
   $("#sync").disabled = !x && busy;
-  $("#sync").textContent = x ? "Скачать JSON" : "Обновить данные";
+  $("#sync").textContent = x ? tr("Download JSON", "Скачать JSON") : tr("Refresh data", "Обновить данные");
   $("#network").textContent = x?.network === "mainnet" ? "Mainnet" : "Testnet";
   $("#time").textContent = x ? dateTime(x.ts) : stamp ? time(stamp) : "";
   $("#mode").innerHTML = x
-    ? "<b>Только чтение</b><br>Локальный снимок<br>" + dateTime(x.ts)
-    : "<b>Изолированная ВМ</b><br>QEMU · KVM<br>Доступ через SSH";
+    ? tr("<b>Read only</b><br>Local snapshot<br>", "<b>Только чтение</b><br>Локальный снимок<br>") + dateTime(x.ts)
+    : tr("<b>Isolated VM</b><br>QEMU · KVM<br>SSH access", "<b>Изолированная ВМ</b><br>QEMU · KVM<br>Доступ через SSH");
   if (readOnly && !x) {
-    $("#mode").innerHTML = "<b>Только чтение</b><br>Локальные снимки";
-    $("#network").textContent = "Локально";
+    $("#mode").innerHTML = tr("<b>Read only</b><br>Local snapshots", "<b>Только чтение</b><br>Локальные снимки");
+    $("#network").textContent = tr("Local", "Локально");
   }
   $("#sync").hidden = readOnly && !x;
   $("#notice").hidden = !!x;
@@ -483,7 +535,7 @@ function draw() {
     '<div class="title"><h1>' +
     pages[page] +
     "</h1>" +
-    badge(x ? "Снимок · Только чтение" : readOnly ? "Только чтение" : "KVM · Лаборатория", "violet") +
+    badge(x ? tr("Snapshot · Read only", "Снимок · Только чтение") : readOnly ? tr("Read only", "Только чтение") : tr("KVM · Lab", "KVM · Лаборатория"), "violet") +
     "</div>";
   const body = $("#content");
   if (x) {
@@ -500,9 +552,9 @@ function draw() {
       body.insertAdjacentHTML(
         "beforeend",
         box(
-          "Только чтение",
-          "<p>Журнал и операции доступны отдельно на изолированной ВМ. Настройки из снимка не переносятся.</p>" +
-            (readOnly ? "" : actions('<button data-source="0">Перейти на ВМ</button>')),
+          tr("Read only", "Только чтение"),
+          tr("<p>Logs and operations are available on a separate isolated VM. Settings from this snapshot are not applied.</p>", "<p>Журнал и операции доступны отдельно на изолированной ВМ. Настройки из снимка не переносятся.</p>") +
+            (readOnly ? "" : actions(tr("<button data-source=\"0\">Open VM</button>", "<button data-source=\"0\">Перейти на ВМ</button>"))),
         ),
       );
     return;
@@ -511,14 +563,14 @@ function draw() {
     body.innerHTML =
       title +
       box(
-        "Снимки узлов",
-        "<p>Откройте один или несколько файлов JSON из gui/snapshot.py. Данные остаются в браузере. Операции на ВМ доступны при запуске с адаптером лаборатории.</p>" +
-          actions('<button id="importData" class="primary">Выбрать снимки</button>'),
+        tr("Node snapshots", "Снимки узлов"),
+        tr("<p>Open one or more JSON files from gui/snapshot.py. Data stays in this browser. VM operations require the lab adapter.</p>", "<p>Откройте один или несколько файлов JSON из gui/snapshot.py. Данные остаются в браузере. Операции на ВМ доступны при запуске с адаптером лаборатории.</p>") +
+          actions(tr("<button id=\"importData\" class=\"primary\">Choose snapshots</button>", "<button id=\"importData\" class=\"primary\">Выбрать снимки</button>")),
       );
     return;
   }
   if (!d) {
-    body.innerHTML = title + "<p>Ожидание данных лаборатории…</p>";
+    body.innerHTML = title + tr("<p>Waiting for lab data…</p>", "<p>Ожидание данных лаборатории…</p>");
     return;
   }
   const logs = d.history
@@ -530,20 +582,20 @@ function draw() {
         "</time><b>" +
         esc(past[h.action]) +
         "</b><span>" +
-        (h.seconds == null ? "—" : esc(h.seconds) + " с") +
+        (h.seconds == null ? "—" : esc(h.seconds) + tr("s", " с")) +
         "</span>" +
-        badge(h.interrupted ? "Прервано" : h.ok ? "Успешно" : "Отклонено", h.ok ? "good" : "warn") +
+        badge(h.interrupted ? tr("Interrupted", "Прервано") : h.ok ? tr("Completed", "Успешно") : tr("Rejected", "Отклонено"), h.ok ? "good" : "warn") +
         "</div>",
     )
     .join("");
   const target = d.pending === "install" ? "install" : "recovery";
-  const interrupted = d.pending === "restore" ? "Восстановление прервано" : "Установка прервана";
+  const interrupted = d.pending === "restore" ? tr("Restore interrupted", "Восстановление прервано") : tr("Installation interrupted", "Установка прервана");
   const info =
     d.pending === "restore"
-      ? "Перед продолжением образ будет проверен заново. Запишутся только отличающиеся блоки."
+      ? tr("The image will be rechecked before resuming. Only changed blocks will be written.", "Перед продолжением образ будет проверен заново. Запишутся только отличающиеся блоки.")
       : d.resume
-        ? "Раздел TrieDB найден. Установку можно продолжить после проверки базы, без повторной разметки."
-        : "Требуется ручная проверка дисков. Повторная разметка отключена.";
+        ? tr("TrieDB partition found. Resume after verifying the database, keeping the current partitions.", "Раздел TrieDB найден. Установку можно продолжить после проверки базы, без повторной разметки.")
+        : tr("Check the disks manually. Repartitioning is disabled.", "Требуется ручная проверка дисков. Повторная разметка отключена.");
   body.innerHTML =
     title +
     (d.pending && !busy
@@ -552,7 +604,7 @@ function draw() {
         "</b><div>" +
         info +
         "</div>" +
-        (page !== target ? go(target, "К операции") : "") +
+        (page !== target ? go(target, tr("View operation", "К операции")) : "") +
         "</div>"
       : "") +
     labView(logs);
@@ -582,7 +634,7 @@ function failed() {
   busy = true;
   draw();
   $("#notice").textContent =
-    "Связь с панелью прервалась. Повторно откройте ссылку сеанса и проверьте журнал.";
+    tr("Connection to the dashboard lost. Reopen the session link and check the log.", "Связь с панелью прервалась. Повторно откройте ссылку сеанса и проверьте журнал.");
 }
 async function start(action, confirm) {
   if (readOnly || busy || (source && action !== "inspect")) return;
@@ -610,6 +662,7 @@ document.onchange = (e) => {
 document.onclick = (e) => {
   const b = e.target.closest("button");
   if (!b || b.disabled) return;
+  if (b.dataset.language) return chooseLanguage(b.dataset.language);
   const a = b.id;
   if (a === "toggle") {
     b.setAttribute("aria-expanded", document.body.classList.toggle("open"));
@@ -681,26 +734,26 @@ function monitor(d, page, period, filter) {
   const depth = tests.filter((a) => a.header === "ok" && a.state === "ok").at(-1)?.depth;
   const syncState = () =>
     d.syncing === false && r.reference_minus_local != null && Math.abs(r.reference_minus_local) <= 10
-      ? chip("Синхронизирована")
+      ? chip(tr("In sync", "Синхронизирована"))
       : d.syncing === true
-        ? chip("Синхронизация", "gold")
-        : chip("Проверить высоту", "gold");
+        ? chip(tr("Syncing", "Синхронизация"), "gold")
+        : chip(tr("Check height", "Проверить высоту"), "gold");
   const historyBox = () =>
     box(
-      "История RPC",
+      tr("RPC history", "История RPC"),
       rows([
-        ["Блоки получены", okCount("header") + " из " + tests.length],
-        ["Состояние получено", okCount("state") + " из " + tests.length],
-        ["Наибольшая успешная глубина", depth ? fmt(depth) : "—"],
+        [tr("Blocks retrieved", "Блоки получены"), okCount("header") + tr(" of ", " из ") + tests.length],
+        [tr("State retrieved", "Состояние получено"), okCount("state") + tr(" of ", " из ") + tests.length],
+        [tr("Deepest successful probe", "Наибольшая успешная глубина"), depth ? fmt(depth) : "—"],
       ]),
-      link("history", "Открыть"),
+      link("history", tr("Open", "Открыть")),
     );
   const testing = (x) =>
     x === "ok"
-      ? chip("Доступно")
+      ? chip(tr("Available", "Доступно"))
       : x === "unknown"
-        ? chip("Нет ответа", "muted")
-        : chip("Нет данных", "gold");
+        ? chip(tr("No response", "Нет ответа"), "muted")
+        : chip(tr("No data", "Нет данных"), "gold");
   function historyView() {
     let list = tests
       .map(
@@ -721,30 +774,30 @@ function monitor(d, page, period, filter) {
     return (
       '<div class="tiles">' +
       box(
-        "Чтение блоков",
+        tr("Block reads", "Чтение блоков"),
         '<div class="num">' +
           okCount("header") +
-          " <small>из " +
+          tr(" <small>of ", " <small>из ") +
           tests.length +
           "</small></div><small>eth_getBlockByNumber</small>",
       ) +
       box(
-        "Историческое состояние",
+        tr("Historical state", "Историческое состояние"),
         '<div class="num">' +
           okCount("state") +
-          " <small>из " +
+          tr(" <small>of ", " <small>из ") +
           tests.length +
           "</small></div><small>eth_getBalance</small>",
       ) +
       "</div>" +
       box(
-        "Выборка от блока " + fmt(n.height),
-        '<table class="probes"><thead><tr><th>Глубина</th><th>Блок</th><th>Время блока</th><th>Блок RPC</th><th>Состояние</th></tr></thead><tbody>' +
+        tr("Sample from block ", "Выборка от блока ") + fmt(n.height),
+        tr("<table class=\"probes\"><thead><tr><th>Depth</th><th>Block</th><th>Block time</th><th>RPC block</th><th>State</th></tr></thead><tbody>", "<table class=\"probes\"><thead><tr><th>Глубина</th><th>Блок</th><th>Время блока</th><th>Блок RPC</th><th>Состояние</th></tr></thead><tbody>") +
           list +
           "</tbody></table>",
       ) +
       note(
-        "Глубина указана в блоках от локальной высоты. Для состояния запрошен баланс системного контракта стейкинга на том же блоке. Проверены только перечисленные точки. Полнота архива и точная граница хранения не определялись.",
+        tr("Depth is measured in blocks from the local tip. Each state probe reads the staking system contract balance at that block. The probes do not establish archive completeness or an exact retention boundary.", "Глубина указана в блоках от локальной высоты. Для состояния запрошен баланс системного контракта стейкинга на том же блоке. Проверены только перечисленные точки. Полнота архива и точная граница хранения не определялись."),
       )
     );
   }
@@ -761,29 +814,29 @@ function monitor(d, page, period, filter) {
     '"/></svg>';
   const esc = (x) => String(x ?? "—").replace(/[&<>"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
   const fmt = (x, m = 3) =>
-    !Number.isFinite(x) ? "—" : x.toLocaleString("ru-RU", { maximumFractionDigits: m });
+    !Number.isFinite(x) ? "—" : x.toLocaleString(tr("en-US", "ru-RU"), { maximumFractionDigits: m });
   const clock = (t) => new Date(t * 1000).toISOString().slice(11, 16);
   const stamp = (t) =>
     t
-      ? new Date(t * 1000).toLocaleString("ru-RU", {
+      ? new Date(t * 1000).toLocaleString(tr("en-US", "ru-RU"), {
           timeZone: "UTC",
           dateStyle: "short",
           timeStyle: "short",
         }) + " UTC"
       : "—";
   const statuses = {
-    PASS: "Пройдено",
-    WARN: "Внимание",
-    FAIL: "Ошибки",
-    SKIP: "Пропущено",
-    INFO: "Сведения",
+    PASS: tr("Passed", "Пройдено"),
+    WARN: tr("Warnings", "Внимание"),
+    FAIL: tr("Errors", "Ошибки"),
+    SKIP: tr("Skipped", "Пропущено"),
+    INFO: tr("Info", "Сведения"),
   };
   const total = (code) => d.doctor.filter((x) => x[2] === code).length;
-  const link = (k, txt = "Подробнее") =>
+  const link = (k, txt = tr("Details", "Подробнее")) =>
     '<button class="link" data-go="' + k + '">' + txt + ic("next", 14) + "</button>";
   const chip = (txt, cl = "green") =>
     '<span class="chip ' + cl + '"><i class="dot"></i>' + txt + "</span>";
-  const bool = (x, yes = "Да", no = "Нет") => (x == null ? "—" : x ? yes : no);
+  const bool = (x, yes = tr("Yes", "Да"), no = tr("No", "Нет")) => (x == null ? "—" : x ? yes : no);
   const rows = (list) =>
     "<div>" +
     list
@@ -811,44 +864,44 @@ function monitor(d, page, period, filter) {
   const grid = (a, b) => '<div class="tiles">' + a + b + "</div>";
   const service = () =>
     box(
-      "Службы ноды",
+      tr("Node services", "Службы ноды"),
       rows(
         [
-          ["monad-bft", "Консенсус"],
-          ["monad-execution", "Исполнение"],
+          ["monad-bft", tr("Consensus", "Консенсус")],
+          ["monad-execution", tr("Execution", "Исполнение")],
           ["monad-rpc", "RPC"],
         ].map(([key, name]) => [
           name + " <small> · " + key + "</small>",
-          r.services?.[key] === "active" ? chip("Работает") : chip(esc(r.services?.[key]), "gold"),
+          r.services?.[key] === "active" ? chip(tr("Running", "Работает")) : chip(esc(r.services?.[key]), "gold"),
         ]),
       ),
-      link("recovery", "Проверка"),
+      link("recovery", tr("Inspect", "Проверка")),
     );
   const act = () =>
     v.consensus == null
-      ? chip("Сет неизвестен", "muted")
+      ? chip(tr("Set unknown", "Сет неизвестен"), "muted")
       : v.consensus
-        ? chip("В активном сете")
-        : chip("Вне активного сета", "gold");
+        ? chip(tr("In the active set", "В активном сете"))
+        : chip(tr("Outside the active set", "Вне активного сета"), "gold");
   const sync = () =>
     v.in_sync == null
-      ? chip("Нет данных", "muted")
+      ? chip(tr("No data", "Нет данных"), "muted")
       : v.in_sync
-        ? chip("Синхронизирован")
-        : chip("Отставание", "gold");
+        ? chip(tr("In sync", "Синхронизирован"))
+        : chip(tr("Behind", "Отставание"), "gold");
   const vbox = () =>
     box(
-      "Реестр MonadInfra",
+      tr("MonadInfra registry", "Реестр MonadInfra"),
       rows([
         [
-          "Статус проверок",
+          tr("Compliance", "Статус проверок"),
           esc(v.compliance?.toUpperCase()),
           v.compliance === "green" ? "green" : "gold",
         ],
-        ["Флаг VDP", bool(v.registry_vdp, "Да", "Нет")],
-        ["Окно ротации", v.rotation === "in" ? "Внутри" : v.rotation === "out" ? "Вне окна" : "—"],
+        [tr("VDP flag", "Флаг VDP"), bool(v.registry_vdp, tr("Yes", "Да"), tr("No", "Нет"))],
+        [tr("Rotation window", "Окно ротации"), v.rotation === "in" ? tr("Inside", "Внутри") : v.rotation === "out" ? tr("Outside", "Вне окна") : "—"],
       ]),
-      link("vdp", "Открыть VDP"),
+      link("vdp", tr("View VDP", "Открыть VDP")),
     );
   const card = (key, icon, title, num, sub, cl) =>
     '<button class="box card" data-go="' +
@@ -868,43 +921,43 @@ function monitor(d, page, period, filter) {
     card(
       "recovery",
       "stack",
-      "Высота блока",
+      tr("Block height", "Высота блока"),
       fmt(r.local_height),
-      'Публичный RPC <span class="break">' + fmt(r.reference_height) + "</span>",
+      tr("Public RPC <span class=\"break\">", "Публичный RPC <span class=\"break\">") + fmt(r.reference_height) + "</span>",
       "purple",
     ) +
     (full
       ? card(
           "perf",
           "vote",
-          "Фиксации блоков",
+          tr("Block commits", "Фиксации блоков"),
           fmt(q.current.commits),
-          "За час · ранее " + fmt(q.previous.commits),
+          tr("Last hour · previous ", "За час · ранее ") + fmt(q.previous.commits),
           "green",
         )
       : card(
           "perf",
           "vote",
-          "Создано голосов",
+          tr("Votes cast", "Создано голосов"),
           fmt(q.current.votes_created),
           fmt(q.current.votes_created_per_100_observed_rounds) +
-            ' на 100 раундов <span class="break">за час</span>',
+            tr(" per 100 rounds <span class=\"break\">in the last hour</span>", " на 100 раундов <span class=\"break\">за час</span>"),
           "green",
         )) +
     card(
       "network",
       "network",
-      "Обнаружено пиров",
+      tr("Peers discovered", "Обнаружено пиров"),
       fmt(n.gauges.discovered_peers),
-      "Сессий WireAuth · " + fmt(n.gauges.live_sessions),
+      tr("WireAuth sessions · ", "Сессий WireAuth · ") + fmt(n.gauges.live_sessions),
       "INFO",
     ) +
     card(
       "perf",
       "time",
-      "Тайм-ауты",
+      tr("Timeouts", "Тайм-ауты"),
       fmt(q.current.local_timeouts),
-      "За час · ранее " + fmt(q.previous.local_timeouts),
+      tr("Last hour · previous ", "За час · ранее ") + fmt(q.previous.local_timeouts),
       "gold",
     ) +
     "</div>";
@@ -942,17 +995,17 @@ function monitor(d, page, period, filter) {
         arcs +
         '</g></svg><div class="center"><b>' +
         (count || "—") +
-        '</b><small>проверок</small></div></div><div class="statusgrid">' +
+        tr("</b><small>checks</small></div></div><div class=\"statusgrid\">", "</b><small>проверок</small></div></div><div class=\"statusgrid\">") +
         labels +
         "</div>",
-      link("doctor", "Все проверки"),
+      link("doctor", tr("All checks", "Все проверки")),
     );
   }
   function chart() {
     let delay = series === "delay";
     return (
       '<section class="box chartbox"><div class="spread charthead"><h2>' +
-      (delay ? (full ? "Задержка BFT" : "Задержка голосования") : "Пиры и сессии") +
+      (delay ? (full ? tr("BFT latency", "Задержка BFT") : tr("Vote latency", "Задержка голосования")) : tr("Peers and sessions", "Пиры и сессии")) +
       '</h2><div class="tabs">' +
       [1, 6, 24]
         .map(
@@ -965,10 +1018,10 @@ function monitor(d, page, period, filter) {
             (x === period ? "chosen" : "") +
             '">' +
             x +
-            " ч</button>",
+            tr("h</button>", " ч</button>"),
         )
         .join("") +
-      '</div></div><div class="row legend"></div><div class="chart" role="img" aria-label="Временной ряд из Prometheus, UTC" tabindex="0"></div></section>'
+      tr("</div></div><div class=\"row legend\"></div><div class=\"chart\" role=\"img\" aria-label=\"Prometheus time series, UTC\" tabindex=\"0\"></div></section>", "</div></div><div class=\"row legend\"></div><div class=\"chart\" role=\"img\" aria-label=\"Временной ряд из Prometheus, UTC\" tabindex=\"0\"></div></section>")
     );
   }
   function draw() {
@@ -976,14 +1029,14 @@ function monitor(d, page, period, filter) {
     if (!el) return;
     const delay = series === "delay",
       keys = delay ? ["p99", "p50"] : ["peers", "sessions"],
-      names = delay ? ["P99", "P50"] : ["Пиры", "Сессии"],
-      unit = delay ? " мс" : "";
+      names = delay ? ["P99", "P50"] : [tr("Peers", "Пиры"), tr("Sessions", "Сессии")],
+      unit = delay ? tr(" ms", " мс") : "";
     const start = d.ts - period * 3600,
       colors = ["#ac8dff", "#61dcb9"];
     const data = keys.map((k) => (d.series[k] || []).filter(([t]) => t >= start && t <= d.ts));
     const vals = data.flatMap((arr) => arr.map((a) => a[1]));
     if (!vals.length) {
-      el.textContent = "Нет замеров за этот период";
+      el.textContent = tr("No samples for this period", "Нет замеров за этот период");
       return;
     }
     const w = el.clientWidth,
@@ -1121,8 +1174,8 @@ function monitor(d, page, period, filter) {
   }
   function compare(data, names) {
     return box(
-      "Сравнение по часам",
-      "<table><thead><tr><th>Показатель</th><th>За 1 ч</th><th>Ранее</th></tr></thead><tbody>" +
+      tr("Hourly comparison", "Сравнение по часам"),
+      tr("<table><thead><tr><th>Metric</th><th>Last hour</th><th>Previous hour</th></tr></thead><tbody>", "<table><thead><tr><th>Показатель</th><th>За 1 ч</th><th>Ранее</th></tr></thead><tbody>") +
         Object.entries(names)
           .map(
             ([k, name]) =>
@@ -1139,40 +1192,40 @@ function monitor(d, page, period, filter) {
     );
   }
   const doctorNames = {
-    "monad.authudp": "События WireAuth",
-    "ram.swap": "Занятое место в swap",
-    "disk.role": "Назначение диска",
-    "sysctl.swappiness": "Параметр swappiness",
-    ntp: "Синхронизация NTP",
-    needrestart: "Автоперезапуск служб",
-    "monad.authudp-peers": "Пиры Authenticated UDP",
-    "disk.sched": "Планировщик диска",
-    "cpu.clock": "Частота CPU",
-    "disk.iops": "Тест IOPS",
-    "net.firewall": "Сетевой экран",
-    "monad.upstream": "Входящие связи валидатора",
-    "disk.os-free": "Свободное место",
-    "ssh.passwordauth": "Вход по паролю",
-    "ssh.rootlogin": "Вход root",
-    "ram.total": "Оперативная память",
-    hardware: "Оборудование",
-    security: "Безопасность",
+    "monad.authudp": tr("WireAuth events", "События WireAuth"),
+    "ram.swap": tr("Swap in use", "Занятое место в swap"),
+    "disk.role": tr("Disk role", "Назначение диска"),
+    "sysctl.swappiness": tr("Swappiness", "Параметр swappiness"),
+    ntp: tr("NTP synchronization", "Синхронизация NTP"),
+    needrestart: tr("Automatic service restart", "Автоперезапуск служб"),
+    "monad.authudp-peers": tr("Authenticated UDP peers", "Пиры Authenticated UDP"),
+    "disk.sched": tr("Disk scheduler", "Планировщик диска"),
+    "cpu.clock": tr("CPU frequency", "Частота CPU"),
+    "disk.iops": tr("IOPS benchmark", "Тест IOPS"),
+    "net.firewall": tr("Firewall", "Сетевой экран"),
+    "monad.upstream": tr("Upstream validators", "Входящие связи валидатора"),
+    "disk.os-free": tr("Free space", "Свободное место"),
+    "ssh.passwordauth": tr("Password login", "Вход по паролю"),
+    "ssh.rootlogin": tr("Root login", "Вход root"),
+    "ram.total": tr("Memory", "Оперативная память"),
+    hardware: tr("Hardware", "Оборудование"),
+    security: tr("Security", "Безопасность"),
     monad: "Monad",
-    os: "ОС",
+    os: tr("OS", "ОС"),
   };
   function ntpNote() {
     const nt = d.ntpsec;
     if (!nt || !d.doctor.some((a) => a[1] === "ntp" && a[2] === "FAIL")) return "";
     return (
-      '<div class="clocknote"><b>Повторная проверка NTPsec</b><br>Monad Doctor не распознал службу NTPsec. ' +
-      (nt.synced ? "Система подтверждает синхронизацию" : "Синхронизация не подтверждена") +
-      ". Смещение выбранного источника " +
+      tr("<div class=\"clocknote\"><b>NTPsec follow-up</b><br>Monad Doctor did not recognize the NTPsec service. ", "<div class=\"clocknote\"><b>Повторная проверка NTPsec</b><br>Monad Doctor не распознал службу NTPsec. ") +
+      (nt.synced ? tr("The system reports a synchronized clock", "Система подтверждает синхронизацию") : tr("Synchronization is unconfirmed", "Синхронизация не подтверждена")) +
+      tr(". Selected source offset ", ". Смещение выбранного источника ") +
       fmt(nt.offset, 4) +
-      " мс. Ниже сохранены исходные оценки Doctor.</div>"
+      tr(" ms. The original Doctor results appear below.</div>", " мс. Ниже сохранены исходные оценки Doctor.</div>")
     );
   }
   function doctor() {
-    const statusesAll = { ALL: "Все", ...statuses },
+    const statusesAll = { ALL: tr("All", "Все"), ...statuses },
       order = ["FAIL", "WARN", "SKIP", "INFO", "PASS"];
     return (
       ntpNote() +
@@ -1193,8 +1246,8 @@ function monitor(d, page, period, filter) {
         .join("") +
       "</div>" +
       box(
-        "Результаты Doctor",
-        '<p class="sub">Четыре раздела без теста диска и без root. Проверьте предупреждения SSH отдельно через sshd -T с правами администратора.</p>' +
+        tr("Doctor results", "Результаты Doctor"),
+        tr("<p class=\"sub\">Four sets of checks without disk benchmarks or root access. Verify SSH warnings separately with sshd -T as an administrator.</p>", "<p class=\"sub\">Четыре раздела без теста диска и без root. Проверьте предупреждения SSH отдельно через sshd -T с правами администратора.</p>") +
           rows(
             d.doctor
               .filter((a) => filter === "ALL" || a[2] === filter)
@@ -1204,27 +1257,27 @@ function monitor(d, page, period, filter) {
                 statuses[status],
                 status,
               ]),
-          ).replace("<div></div>", "<p>Нет записей для этого фильтра</p>"),
+          ).replace("<div></div>", tr("<p>No results match this filter.</p>", "<p>Нет записей для этого фильтра</p>")),
       )
     );
   }
   function content() {
     const recovery = box(
-      "Сравнение высот",
+      tr("Block height comparison", "Сравнение высот"),
       rows([
-        ["Локальный RPC", fmt(r.local_height)],
-        ["Публичный RPC", fmt(r.reference_height)],
-        ["Публичный минус локальный", fmt(r.reference_minus_local)],
+        [tr("Local RPC", "Локальный RPC"), fmt(r.local_height)],
+        [tr("Public RPC", "Публичный RPC"), fmt(r.reference_height)],
+        [tr("Public minus local", "Публичный минус локальный"), fmt(r.reference_minus_local)],
       ]),
     );
     const packages = box(
-      "Пакеты узла",
+      tr("Node packages", "Пакеты узла"),
       rows(
         ["monad", "monad-services"].map((k) => [
           k,
           esc(u.installed?.[k]) + " / " + esc(u.recommended?.[k]),
         ]),
-      ) + '<div class="read">Установлено / рекомендовано для этой сети</div>',
+      ) + tr("<div class=\"read\">Installed / recommended for this network</div>", "<div class=\"read\">Установлено / рекомендовано для этой сети</div>"),
     );
     if (page === "history") return historyView();
     if (page === "home")
@@ -1242,16 +1295,16 @@ function monitor(d, page, period, filter) {
         '<div class="duo">' +
         chart() +
         compare(q, {
-          commits: "Фиксации блоков",
-          rounds_qc: "Раунды QC",
-          rounds_tc: "Раунды TC",
-          local_timeouts: "Тайм-ауты",
+          commits: tr("Block commits", "Фиксации блоков"),
+          rounds_qc: tr("QC rounds", "Раунды QC"),
+          rounds_tc: tr("TC rounds", "Раунды TC"),
+          local_timeouts: tr("Timeouts", "Тайм-ауты"),
         }) +
         "</div>" +
         note(
-          "Показаны локальные события BFT за час до " +
+          tr("Local BFT events for the hour ending ", "Показаны локальные события BFT за час до ") +
             clock(q.until) +
-            " UTC. Счётчик фиксаций учитывает блоки сети и не показывает, сколько блоков произвёл этот узел.",
+            tr(" UTC. Commits count network blocks and do not measure blocks proposed by this node.", " UTC. Счётчик фиксаций учитывает блоки сети и не показывает, сколько блоков произвёл этот узел."),
         )
       );
     if (page === "perf")
@@ -1259,19 +1312,19 @@ function monitor(d, page, period, filter) {
         '<div class="duo">' +
         chart() +
         compare(q, {
-          votes_created: "Создано голосов",
-          proposals_created: "Начато предложений",
-          rounds_qc: "Раунды QC",
-          rounds_tc: "Раунды TC",
-          local_timeouts: "Локальные тайм-ауты",
+          votes_created: tr("Votes cast", "Создано голосов"),
+          proposals_created: tr("Proposals started", "Начато предложений"),
+          rounds_qc: tr("QC rounds", "Раунды QC"),
+          rounds_tc: tr("TC rounds", "Раунды TC"),
+          local_timeouts: tr("Local timeouts", "Локальные тайм-ауты"),
         }) +
         "</div>" +
         note(
-          "Число голосов за час до " +
+          tr("Votes per 100 rounds for the hour ending ", "Число голосов за час до ") +
             clock(q.until) +
-            " UTC составило " +
+            tr(" UTC · ", " UTC составило ") +
             fmt(q.current.votes_created_per_100_observed_rounds) +
-            " в пересчёте на 100 наблюдаемых раундов QC и TC. Счётчики снимаются независимо. Это локальный показатель, а не официальный рейтинг валидатора.",
+            tr(" based on observed QC and TC rounds. Counters are sampled independently. This local metric does not represent an official validator score.", " в пересчёте на 100 наблюдаемых раундов QC и TC. Счётчики снимаются независимо. Это локальный показатель, а не официальный рейтинг валидатора."),
         )
       );
     if (page === "network")
@@ -1279,32 +1332,32 @@ function monitor(d, page, period, filter) {
         '<div class="duo">' +
         chart() +
         compare(n, {
-          wireauth_buffer_drops: "Из буфера WireAuth",
-          udp_egress_drops: "Исходящие UDP",
-          tcp_egress_drops: "Исходящие TCP",
-          incompatible_chunks: "Несовместимые чанки",
+          wireauth_buffer_drops: tr("WireAuth buffer", "Из буфера WireAuth"),
+          udp_egress_drops: tr("Outbound UDP", "Исходящие UDP"),
+          tcp_egress_drops: tr("Outbound TCP", "Исходящие TCP"),
+          incompatible_chunks: tr("Incompatible chunks", "Несовместимые чанки"),
         }) +
         "</div>" +
         grid(
           box(
-            "Подключения",
+            tr("Connections", "Подключения"),
             rows([
-              ["Обнаружено пиров", fmt(n.gauges.discovered_peers)],
-              ["Сессии WireAuth", fmt(n.gauges.live_sessions)],
+              [tr("Peers discovered", "Обнаружено пиров"), fmt(n.gauges.discovered_peers)],
+              [tr("WireAuth sessions", "Сессии WireAuth"), fmt(n.gauges.live_sessions)],
               ["Upstream", fmt(n.gauges.upstream)],
             ]),
           ),
           box(
-            "Ошибки UDP с загрузки хоста",
+            tr("UDP errors since boot", "Ошибки UDP с загрузки хоста"),
             rows([
-              ["Входящие", fmt(n.host_udp_since_boot.InErrors)],
-              ["Буфер приёма", fmt(n.host_udp_since_boot.RcvbufErrors)],
-              ["Буфер отправки", fmt(n.host_udp_since_boot.SndbufErrors)],
+              [tr("Inbound", "Входящие"), fmt(n.host_udp_since_boot.InErrors)],
+              [tr("Receive buffer", "Буфер приёма"), fmt(n.host_udp_since_boot.RcvbufErrors)],
+              [tr("Send buffer", "Буфер отправки"), fmt(n.host_udp_since_boot.SndbufErrors)],
             ]),
           ),
         ) +
         note(
-          "В таблице показано число отброшенных сообщений. Потери в буфере WireAuth считаются отдельно от UDP. Прочерк означает, что нет надёжного измерения.",
+          tr("The table counts dropped messages. WireAuth buffer drops are counted separately from UDP errors. A dash means no reliable measurement is available.", "В таблице показано число отброшенных сообщений. Потери в буфере WireAuth считаются отдельно от UDP. Прочерк означает, что нет надёжного измерения."),
         )
       );
     if (page === "vdp")
@@ -1312,44 +1365,44 @@ function monitor(d, page, period, filter) {
         grid(
           vbox(),
           box(
-            "Валидатор №" + d.id,
+            tr("Validator #", "Валидатор №") + d.id,
             rows([
-              ["Активный набор", act()],
-              ["Синхронизация", sync()],
-              ["Метрики", bool(v.has_metrics, "Поступают")],
-              ["Комиссия", v.commission_pct != null ? esc(v.commission_pct) + "%" : "—"],
-              ["Рекомендованная версия", esc(v.expected_version)],
+              [tr("Active set", "Активный набор"), act()],
+              [tr("Syncing", "Синхронизация"), sync()],
+              [tr("Metrics", "Метрики"), bool(v.has_metrics, tr("Reporting", "Поступают"))],
+              [tr("Commission", "Комиссия"), v.commission_pct != null ? esc(v.commission_pct) + "%" : "—"],
+              [tr("Recommended version", "Рекомендованная версия"), esc(v.expected_version)],
             ]),
           ),
         ) +
         note(
-          "Публикация MonadInfra за " +
+          tr("MonadInfra snapshot from ", "Публикация MonadInfra за ") +
             stamp(v.published_at) +
-            ". Статус VDP, результат проверок и участие в консенсусе учитываются раздельно. Сумма делегации фонда из этих полей не определяется.",
+            tr(". VDP status, compliance and consensus participation are tracked separately. These fields do not indicate the amount delegated by the Foundation.", ". Статус VDP, результат проверок и участие в консенсусе учитываются раздельно. Сумма делегации фонда из этих полей не определяется."),
         )
       );
     if (page === "security")
       return (
         grid(
           box(
-            "Метрики",
+            tr("Metrics", "Метрики"),
             rows([
-              ["BFT · 9143", bool(sec.native_9143, "Доступны")],
-              ["RPC · 9144", bool(sec.native_9144, "Доступны")],
-              ["Сетевой экран", bool(sec.ufw_active, "Активен", "Выключен")],
+              ["BFT · 9143", bool(sec.native_9143, tr("Available", "Доступны"))],
+              ["RPC · 9144", bool(sec.native_9144, tr("Available", "Доступны"))],
+              [tr("Firewall", "Сетевой экран"), bool(sec.ufw_active, tr("Active", "Активен"), tr("Off", "Выключен"))],
             ]),
           ),
           box(
-            "Конфигурация",
+            tr("Configuration", "Конфигурация"),
             rows([
-              ["Права node.toml", bool(sec.config_permissions)],
-              ["Права окружения", bool(sec.environment_permissions)],
-              ["Устаревший ключ удалён", bool(sec.removed_key_absent)],
+              [tr("node.toml permissions", "Права node.toml"), bool(sec.config_permissions)],
+              [tr("Environment permissions", "Права окружения"), bool(sec.environment_permissions)],
+              [tr("Obsolete setting removed", "Устаревший ключ удалён"), bool(sec.removed_key_absent)],
             ]),
           ),
         ) +
         note(
-          "Проверки выполнены без root. Прочерк означает отсутствие данных. Доступность локальных метрик не определяет доступ извне.",
+          tr("Checks ran without root privileges. A dash indicates unavailable data. Local metrics availability does not establish external access.", "Проверки выполнены без root. Прочерк означает отсутствие данных. Доступность локальных метрик не определяет доступ извне."),
         )
       );
     if (page === "upgrade")
@@ -1357,45 +1410,45 @@ function monitor(d, page, period, filter) {
         grid(
           packages,
           box(
-            "Проверка обновления",
+            tr("Upgrade check", "Проверка обновления"),
             rows([
-              ["Сеть", esc(d.network)],
-              ["Нерешённые проверки", fmt(u.blockers), u.blockers ? "gold" : ""],
+              [tr("Network", "Сеть"), esc(d.network)],
+              [tr("Unresolved checks", "Нерешённые проверки"), fmt(u.blockers), u.blockers ? "gold" : ""],
               [
-                full ? "Источник" : "Версия по MonadInfra",
+                full ? tr("Source", "Источник") : tr("MonadInfra version", "Версия по MonadInfra"),
                 full ? "networks.json" : esc(v.expected_version),
               ],
             ]),
           ),
         ) +
         note(
-          "Перед изменением пакетов проверьте подписанный анонс и все замечания CLI. В этом отчёте доступна только сверка версий.",
+          tr("Verify the signed announcement and resolve CLI warnings before changing packages. This report compares versions only.", "Перед изменением пакетов проверьте подписанный анонс и все замечания CLI. В этом отчёте доступна только сверка версий."),
         )
       );
     if (page === "recovery")
       return (
         grid(service(), recovery) +
         note(
-          "Высоты получены двумя последовательными запросами. Небольшая разница возможна даже при нормальной синхронизации. Перезапуск, откат и работа со снимками в этом окне отключены.",
+          tr("Two consecutive requests provided these heights. Small differences are normal during sync. Restart, rollback and snapshot operations are disabled in this view.", "Высоты получены двумя последовательными запросами. Небольшая разница возможна даже при нормальной синхронизации. Перезапуск, откат и работа со снимками в этом окне отключены."),
         )
       );
     if (page === "install")
       return (
         grid(
           box(
-            "Параметры узла",
+            tr("Node configuration", "Параметры узла"),
             rows([
-              ["Сеть", esc(d.network)],
+              [tr("Network", "Сеть"), esc(d.network)],
               ["Chain ID", q.chain_id],
-              ["Версия Monad", esc(u.installed?.monad)],
+              [tr("Monad version", "Версия Monad"), esc(u.installed?.monad)],
             ]),
           ),
           box(
-            "Порядок подготовки",
-            '<p class="note">1. Выберите роль узла и сеть.<br>2. Сверьте диски и требования в Monad Doctor.<br>3. Проверьте план установки в терминале.</p>',
+            tr("Preparation", "Порядок подготовки"),
+            tr("<p class=\"note\">1. Choose a node role and network.<br>2. Review disks and requirements in Monad Doctor.<br>3. Review the installation plan in your terminal.</p>", "<p class=\"note\">1. Выберите роль узла и сеть.<br>2. Сверьте диски и требования в Monad Doctor.<br>3. Проверьте план установки в терминале.</p>"),
             link("doctor", "Doctor"),
           ),
-        ) + note("Этот снимок показывает конфигурацию на момент сбора. Изменить сервер из него нельзя.")
+        ) + note(tr("This report shows the configuration at collection time. It cannot modify the server.", "Этот снимок показывает конфигурацию на момент сбора. Изменить сервер из него нельзя."))
       );
   }
 
@@ -1473,7 +1526,7 @@ async function importFiles(input) {
     draw();
   } catch {
     $("#feedback").textContent =
-      "Не удалось открыть снимок. Выберите JSON из Monad Tools до 2 МиБ, максимум 12 снимков.";
+      tr("Could not load the snapshot. Choose up to 12 Monad Tools JSON files, each up to 2 MiB.", "Не удалось открыть снимок. Выберите JSON из Monad Tools до 2 МиБ, максимум 12 снимков.");
   } finally {
     input.value = "";
   }

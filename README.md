@@ -29,12 +29,12 @@ Start a local session with `./monad-tools gui`. Open the loopback URL printed in
 
 ![Monad Tools dashboard with example peer counts, vote delay and diagnostic checks](docs/screenshots/overview.png)
 
-*Illustrative data throughout. Screenshots show the Russian interface. No live node records are included.*
+*Illustrative data throughout. English is the default. Switch between EN and RU without closing a report. No live node records are included.*
 
 ### Open your own report
 
 1. On the node, run the collector from the checkout as an ordinary user. Substitute your network, validator ID and display name.
-2. Transfer the JSON privately to your workstation. In the dashboard, select **Открыть JSON** (Open JSON) and choose the file.
+2. Transfer the JSON privately to your workstation. In the dashboard, select **Open JSON** and choose the file.
 3. Use the source selector to switch reports. The time shown is the snapshot time. Generate another report to refresh the data.
 
 ```bash
