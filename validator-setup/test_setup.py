@@ -141,6 +141,34 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return self.path("events").read_text().splitlines()
 
+    def test_disk_gate_handles_padded_fields_and_busy_drives(self):
+        # Use a fixture file as the block device. No real inventory or service access.
+        gate = re.search(r"^assert_empty_nvme\(\) \{\n.*?^\}$", SOURCE, re.M | re.S).group()
+        gate = gate.replace('-b "/dev/$name"', '-f "$FIXTURE/device"')
+        gate = gate.replace("/sys/class/block/$name/holders", "$FIXTURE/holders")
+        self.path("holders").mkdir()
+        mocks = r"""
+lsblk() {
+  case "$*" in
+    "-dn -o SERIAL") printf "%s\n" "$INVENTORY" ;;
+    "-dn -o SERIAL "*) echo LAB ;;
+    "-rdn -o RO "*) echo "$RO" ;;
+    *" RO "*) echo " 0" ;;
+    *" TYPE "*) echo disk ;;
+    *" MOUNTPOINTS "*) echo "$MOUNT" ;;
+    *) return 1 ;;
+  esac
+}
+wipefs() { echo '{"signatures":[]}'; }
+INVENTORY=LAB RO=0 MOUNT=
+"""
+        for env, rc in [("", 0), ("RO=1", 1), ("INVENTORY=$'LAB\\nLAB'", 1),
+                        ("MOUNT=/", 1), ("MOUNT='[SWAP]'", 1)]:
+            with self.subTest(env=env):
+                self.execute("assert_empty_nvme nvme1n1 LAB", gate + mocks + env, expected=rc)
+        self.path("holders/md1").touch()
+        self.execute("assert_empty_nvme nvme1n1 LAB", gate + mocks, expected=1)
+
     def test_key_verification_has_a_private_home(self):
         self.write("archive.gpg", key(FPR))
         self.execute('archive_key_matches "$MONAD_APT_KEYRING"', r"""

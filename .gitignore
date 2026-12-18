@@ -23,3 +23,14 @@ id-secp
 id-bls
 id_ed25519
 id_rsa
+
+# Private dashboard reports and operator state
+monad-report*.json
+/gui/*.json
+/gui/*.jsonl
+/gui/*.tar*
+/gui/*.gz
+/gui/*.img
+/gui/*.raw
+/gui/*.qcow2
+/gui/transport

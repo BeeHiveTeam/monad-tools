@@ -22,10 +22,35 @@ def run(argv, env=None, stdin="", cwd=None):
 
 
 class Doctor(unittest.TestCase):
-    def check(self, commands, env=None):
+    def check(self, commands, env=None, no_triedb=False):
         source = (ROOT / "doctor/monad-doctor").read_text()
+        if no_triedb:
+            source = source.replace("/dev/triedb", "/dev/null/missing-triedb")
         self.assertTrue(source.endswith("\nmain\n"))
         return run(["bash"], env, source.removesuffix("\nmain\n") + "\n" + commands).stdout
+
+    def test_disk_roles_include_whole_devices(self):
+        result = self.check("""
+findmnt() { echo /dev/vda1; }
+lsblk() {
+  case "$*" in
+    *NAME,TYPE*) printf 'nvme%s disk\\n' 0n1 1n1 2n1 3n1 4n1 5n1 ;;
+    *NAME,MOUNTPOINT*) case "$*" in
+       *nvme0n1) echo 'nvme0n1 /' ;;
+       *nvme1n1) echo 'nvme1n1' ;;
+       *nvme2n1) echo 'nvme2n1'; echo 'nvme2n1p1 /home/monad' ;;
+       *nvme3n1) echo 'nvme3n1'; echo 'nvme3n1p1' ;;
+       *nvme4n1) echo 'nvme4n1' ;;
+       *nvme5n1) echo 'nvme5n1' ;;
+    esac ;;
+    *) echo 64G ;;
+  esac
+}
+wipefs() { case "$*" in *nvme4n1) echo xfs ;; *nvme5n1) return 1 ;; esac; }
+disk_topology
+""", no_triedb=True)
+        self.assertEqual([line.split("\t")[2] for line in result.splitlines()],
+                         ["os-single", "unused", "node-home", "other", "other", "other"])
 
     def test_iptables_not_readable(self):
         result = self.check("""
@@ -280,7 +305,7 @@ print(os.environ["RECEIPT"])
 sys.exit(int(os.environ["SDK_RC"]))
 """)
         self.env = {"RPC": f"http://127.0.0.1:{self.rpc.server_port}", "AMOUNT": "1", "FROM": SENDER,
-                    "VAL_ID": "279", "NETWORK": "testnet", "PYTHONPATH": str(self.root),
+                    "VAL_ID": "123", "NETWORK": "testnet", "PYTHONPATH": str(self.root),
                     "PUBKEY_FILE": str(self.root / "no-pubkey"), "GAS_RESERVE_MON": "2",
                     "RECEIPT": "Tx status: 1", "SDK_RC": "0"}
 
@@ -293,7 +318,7 @@ sys.exit(int(os.environ["SDK_RC"]))
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertFalse((self.root / "called").exists())
         self.assertEqual([x["method"] for x in self.rpc.requests], ["eth_chainId", "eth_getBalance", "eth_call"])
-        self.assertEqual(self.rpc.requests[-1]["params"][0]["data"], "0x84994fec" + f"{279:064x}")
+        self.assertEqual(self.rpc.requests[-1]["params"][0]["data"], "0x84994fec" + f"{123:064x}")
 
     def test_explicit_id_verifies_just_one_node_record(self):
         pubkey = "02" + "55" * 32
@@ -307,7 +332,7 @@ sys.exit(int(os.environ["SDK_RC"]))
         self.assertEqual(result.returncode, 0, result.stdout)
         lookups = [r for r in self.rpc.requests if r["method"] == "eth_call" and
                    r["params"][0]["data"].startswith("0x2b6d639a")]
-        self.assertEqual([r["params"][0]["data"] for r in lookups], ["0x2b6d639a" + f"{279:064x}"])
+        self.assertEqual([r["params"][0]["data"] for r in lookups], ["0x2b6d639a" + f"{123:064x}"])
         for bad in ("0x", "0x1234", self.rpc.answers["validator"].replace(pubkey, "03" + "55" * 32)):
             with self.subTest(result=bad):
                 self.rpc.answers["validator"] = bad

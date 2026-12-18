@@ -62,6 +62,12 @@ DRY_RUN=0
 SKIP_PREFLIGHT=0
 WITH_MONITORING=0
 NEW_TRIEDB_UUID=""
+NODE_DISK=""
+DB_SERIAL=""
+DISK_CONFIRM=""
+LIST_DISKS=0
+CHOOSE_DISKS=0
+VOLUME_TOOL="$(dirname "$0")/../ops/volumes.py"
 TRIEDB_DEV=""
 TRIEDB_PARTITION_DEV=""     # if set, step_triedb_partition uses this disk non-interactively
 WITH_SNAPSHOT_RESTORE=1     # default ON per docs full-node-installation step 15; use --no-snapshot-restore to skip
@@ -95,13 +101,6 @@ NODE_TYPE="full"            # full | validator — default per docs validator-in
                             # an on-chain stake / Auth Address grant).
 NODE_TYPE_EXPLICIT=0        # set if --full-node, --validator, or --node-type= was passed
 ACTION="install"
-LOG_FILE="/tmp/monad-validator-setup-$(date +%Y%m%d-%H%M%S).log"
-# Create the log 0600 up front. stderr of monad-keystore / monad-sign-name-record is appended
-# here, and a keystore password can end up in it (e.g. a password starting with '-' is echoed
-# back by clap as "unexpected argument '-Str0ngPass!'"). With the default root umask the file
-# was 0644 — world-readable, and left behind in /tmp afterwards. Scoped umask: a global one
-# would also strip group/other read from node.toml and friends, which the monad user needs.
-( umask 077; : >>"$LOG_FILE" ) 2>/dev/null || true
 TS=$(date -u +%Y%m%d-%H%M%S)
 DOCTOR_PATH="$(dirname "$0")/../doctor/monad-doctor"
 REPORT_FILE="/var/lib/monad-validator-setup/report-${TS}.json"
@@ -175,6 +174,11 @@ while [[ $# -gt 0 ]]; do
     --with-monitoring) WITH_MONITORING=1 ;;
     --with-vdp-otel) echo "MF-18 retired OTel push. Use native metrics on 9143/9144." >&2; exit 2 ;;
     --no-vdp-otel) : ;;  # backwards compatibility
+    --list-disks) LIST_DISKS=1 ;;
+    --choose-disks) CHOOSE_DISKS=1 ;;
+    --node-disk=*) NODE_DISK="${1#*=}"; [[ -n "$NODE_DISK" ]] || fatal "Missing node disk" ;;
+    --triedb-serial=*) DB_SERIAL="${1#*=}"; [[ -n "$DB_SERIAL" ]] || fatal "Missing TrieDB serial" ;;
+    --confirm-disks=*) DISK_CONFIRM="${1#*=}" ;;
     --triedb-dev=*)    TRIEDB_DEV="${1#*=}" ;;
     --triedb-partition=*) TRIEDB_PARTITION_DEV="${1#*=}" ;;
     --triedb-format)   : ;;
@@ -263,7 +267,12 @@ FLAGS (all optional)
                                     Without on-chain registration, bootstraps refuse
                                     to share peer-list (anti-Sybil), so the node never
                                     finds peers. Promote a full-node after stake is in.
-  --triedb-partition=DEV            DESTRUCTIVE: partition this NVMe for triedb.
+  --list-disks                      Show NVMe candidates by serial without preparing them.
+  --choose-disks                    Select the TrieDB and node location in this terminal.
+  --node-disk=system|SERIAL         Keep /home/monad on the OS or select a blank dedicated NVMe.
+  --triedb-serial=SERIAL            Separate blank NVMe for TrieDB. Requires --node-disk.
+  --confirm-disks=HOME,DB           Exact confirmation of both serials for a fresh installation.
+  --triedb-partition=DEV            DESTRUCTIVE: partition a blank NVMe for triedb.
   --triedb-dev=DEV                  IO-scheduler target (no partitioning).
   --allow-nvme-reformat             Allow nvme format --lbaf=0 under --non-interactive.
   --allow-template-replace          Permit replacing an existing node.toml with the stock
@@ -336,8 +345,45 @@ if [[ -n "$KEYSTORE_PASSWORD_INPUT" ]]; then
   esac
 fi
 
+# Resolve both serials before any change. The new profile is only for a fresh install.
+[[ $EUID -eq 0 ]] || fatal "Run the installer as root"
+if (( CHOOSE_DISKS )); then
+  [[ -z "$NODE_DISK$DB_SERIAL$DISK_CONFIRM$TRIEDB_PARTITION_DEV$TRIEDB_DEV" &&
+     $ACTION == install && $ALLOW_NVME_REFORMAT == 0 && $NON_INTERACTIVE == 0 && $LIST_DISKS == 0 ]] ||
+    fatal "Interactive disk selection cannot be combined with other disk options or non-interactive mode"
+  selection=$(python3 -IB "$VOLUME_TOOL" pick </dev/tty) || fatal "No disk selection"
+  read -r NODE_DISK DB_SERIAL <<<"$selection" || fatal "Invalid selection"
+fi
+if [[ -n "$NODE_DISK$DB_SERIAL$DISK_CONFIRM" ]]; then
+  [[ -n "$NODE_DISK" && -n "$DB_SERIAL" && "$NODE_DISK" != "$DB_SERIAL" ]] ||
+    fatal "Choose two different devices with --node-disk and --triedb-serial"
+  [[ -z "$TRIEDB_PARTITION_DEV$TRIEDB_DEV" && $ACTION == install && $ALLOW_NVME_REFORMAT == 0 && $LIST_DISKS == 0 ]] ||
+    fatal "Serial selection cannot be combined with device paths, reformat, listing or uninstall"
+  if (( ! DRY_RUN && NON_INTERACTIVE )); then
+    [[ $DISK_CONFIRM == "$NODE_DISK,$DB_SERIAL" && $ALLOW_TRIEDB_WIPE == 1 && $NON_INTERACTIVE == 1 ]] ||
+      fatal "Explicit --confirm-disks=HOME,DB and --allow-triedb-wipe required"
+  fi
+fi
 # ===== Pre-checks =====
-[[ $EUID -eq 0 ]] || fatal "Run as root: sudo $0 $*"
+if (( LIST_DISKS )); then
+  exec python3 -IB "$VOLUME_TOOL" list
+fi
+if [[ -n "$DB_SERIAL" ]]; then
+  [[ ! -e /home/monad && ! -L /home/monad && ! -e /dev/triedb && ! -L /dev/triedb ]] ||
+    fatal "Storage selection is for new nodes only"
+  export MONAD_CHECK_CAPACITY=$((1 - SKIP_PREFLIGHT))
+  TRIEDB_PARTITION_DEV=$(python3 -IB "$VOLUME_TOOL" plan "$NODE_DISK" "$DB_SERIAL") || fatal "Invalid disk plan"
+  info "Node home: $NODE_DISK; TrieDB: $DB_SERIAL (/dev/$TRIEDB_PARTITION_DEV)"
+  if (( ! DRY_RUN && ! NON_INTERACTIVE )); then
+    warn "Selected NVMe disks will be partitioned. The current system filesystem will not be reformatted."
+    read -r -p "Type '$NODE_DISK,$DB_SERIAL' to confirm or Enter to cancel: " DISK_CONFIRM </dev/tty ||
+      fatal "Cancelled"
+    [[ "$DISK_CONFIRM" == "$NODE_DISK,$DB_SERIAL" ]] || fatal "Disk confirmation mismatch"
+  fi
+fi
+
+# Use a fresh private file only after selection. A list or cancellation needs no log.
+LOG_FILE=$(mktemp --suffix=.log "/tmp/monad-validator-setup-${TS}-XXXXXXXX") || fatal "Cannot create private log"
 
 # Read interactively from the controlling terminal, not STDIN. This is what
 # makes prompts work when the script is run as `curl ... | sudo bash` — in
@@ -735,10 +781,26 @@ list_free_nvme_disks() {
     if lsblk -ln -o FSTYPE "/dev/$disk" 2>/dev/null | grep -vE '^$' | grep -q .; then continue; fi
     # Skip if the disk already has partitions (a previous install, another project).
     if lsblk -ln -o TYPE "/dev/$disk" 2>/dev/null | grep -qx "part"; then continue; fi
+    assert_empty_nvme "$disk" "$(lsblk -dn -o SERIAL "/dev/$disk")" || continue
     echo "$disk"
   done < <(lsblk -dn -o NAME,TYPE 2>/dev/null | awk '$2=="disk" && $1 ~ /^nvme/ {print $1}')
 }
 
+# A named target and a selection from the menu pass the same final gate.
+assert_empty_nvme() {
+  local name=$1 serial=$2 info types mounts sigs writable holders
+  [[ "$name" =~ ^nvme[0-9]+n[0-9]+$ && -n "$serial" && -b "/dev/$name" ]] || return 1
+  [[ $(lsblk -dn -o SERIAL "/dev/$name") == "$serial" ]] || return 1
+  info=$(lsblk -dn -o SERIAL) || return 1
+  [[ $(grep -Fxc -- "$serial" <<<"$info") == 1 ]] || return 1
+  writable=$(lsblk -rdn -o RO "/dev/$name") || return 1
+  types=$(lsblk -ln -o TYPE "/dev/$name") || return 1
+  mounts=$(lsblk -ln -o MOUNTPOINTS "/dev/$name") || return 1
+  sigs=$(wipefs -n -J "/dev/$name" | python3 -Ic 'import json,sys;print(len(json.load(sys.stdin)["signatures"]))') || return 1
+  [[ $types == disk && $writable == 0 && -z "$mounts" && $sigs == 0 && -d "/sys/class/block/$name/holders" ]] || return 1
+  holders=$(ls -A "/sys/class/block/$name/holders") || return 1
+  [[ -z "$holders" ]] || return 1
+}
 # ===== Step: partition triedb disk (optional, destructive) =====
 # Per docs:
 #   parted $DRIVE mklabel gpt
@@ -750,6 +812,10 @@ list_free_nvme_disks() {
 step_triedb_partition() {
   section "Triedb disk partitioning (optional, DESTRUCTIVE)"
 
+  if [[ -n "${DB_SERIAL:-}" ]]; then
+    [[ ! -L /dev/triedb && ! -e /dev/triedb ]] &&
+      assert_empty_nvme "$TRIEDB_PARTITION_DEV" "$DB_SERIAL" || { err "TrieDB device changed"; return 1; }
+  fi
   # Already done? Skip silently.
   if [[ -L /dev/triedb ]]; then
     if [[ -n "$TRIEDB_PARTITION_DEV" ]]; then
@@ -829,72 +895,13 @@ EOF
     [[ -n "$d" ]] && candidates+=("$d")
   done < <(list_free_nvme_disks)
 
-  # An explicitly named disk wins and must be handled BEFORE the "no free disks" bail-out:
-  # the flag exists precisely for disks the auto-scan rejects (leftover partitions, non-root
-  # md member). Previously the early `return 0` sat above this block, so --triedb-partition
-  # was unreachable exactly when it was needed — and the message in that branch advised the
-  # very flag it had just made impossible to use.
   local target=""
   if [[ -n "$TRIEDB_PARTITION_DEV" ]]; then
     target="${TRIEDB_PARTITION_DEV#/dev/}"
-    if [[ ! -b "/dev/$target" ]]; then
-      err "--triedb-partition=$target: /dev/$target is not a block device"
-      return 1
-    fi
-    info "Using --triedb-partition=$target (operator-specified)"
-    # HARD REFUSAL for the catastrophic cases. Naming a disk explicitly used to bypass every
-    # safety criterion the auto-scan applies, leaving only the `-b` test. A one-character typo
-    # is enough — and the layouts are adjacent (nvme0n1/nvme1n1, and on our second node they
-    # are swapped relative to this one) — sending `nvme format --lbaf=0 --force` and
-    # `parted mklabel gpt` at the live OS disk.
-    # The flag legitimately exists for disks the scan rejects (leftover partitions, stale
-    # filesystem signatures), so those stay allowed behind confirmation; hosting the OS or
-    # carrying an active mount never is.
-    local _root_src _root_dev
-    _root_src=$(findmnt -no SOURCE / 2>/dev/null)
-    _root_dev="${_root_src##*/}"
-    if lsblk -ln -o MOUNTPOINT "/dev/$target" 2>/dev/null | grep -qx "/"; then
-      err "--triedb-partition=$target hosts the root filesystem. Refusing."
-      return 1
-    fi
-    if [[ -n "$_root_dev" && -e "/sys/block/$_root_dev/md" ]]; then
-      local _m
-      while IFS= read -r _m; do
-        if lsblk -ln -o NAME "/dev/$target" 2>/dev/null | grep -qx "$_m"; then
-          err "--triedb-partition=$target is a member of the root RAID array ($_root_dev). Refusing."
-          return 1
-        fi
-      done < <(ls "/sys/block/$_root_dev/md/" 2>/dev/null | sed -n 's/^dev-//p')
-    fi
-    local _mnts
-    _mnts=$(lsblk -ln -o MOUNTPOINT "/dev/$target" 2>/dev/null | grep -vE '^$' | tr '\n' ' ')
-    if [[ -n "$_mnts" ]]; then
-      err "--triedb-partition=$target has active mounts: $_mnts"
-      err "Unmount them first if this disk really is the intended target. Refusing."
-      return 1
-    fi
-    # Non-fatal, but it must be visible: print to STDOUT, not stderr as before, so the layout
-    # actually shows up in CI logs where the operator would notice a wrong disk.
-    # A live triedb has neither FSTYPE nor a mountpoint, so it passes every hard refusal above
-    # and used to get the quietest possible message. Refuse it outright: a partition labelled
-    # "triedb" on the target is the node's database.
-    if lsblk -ln -o PARTLABEL "/dev/$target" 2>/dev/null | grep -qx "triedb"; then
-      err "--triedb-partition=$target already carries a partition labelled 'triedb' — that is a node database."
-      err "Re-partitioning it destroys the chain state. Refusing; wipe it deliberately if that is the intent."
-      return 1
-    fi
-    # Keep the bypass warning unconditional: the new hard refusals cover the OS disk, not the
-    # broader class of "this disk has something on it".
-    warn "Auto-scan safety checks are BYPASSED for an explicitly named disk."
-    if lsblk -ln -o FSTYPE "/dev/$target" 2>/dev/null | grep -vE '^$' | grep -q .; then
-      warn "$target carries filesystem signatures — they will be DESTROYED:"
-    else
-      info "Target layout:"
-    fi
-    lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT "/dev/$target" 2>/dev/null | sed 's/^/    /'
+    [[ "$target" =~ ^nvme[0-9]+n[0-9]+$ ]] || { err "Expected one complete NVMe"; return 1; }
   elif (( ${#candidates[@]} == 0 )); then
     info "No free NVMe disks found (all are in OS RAID / mounted / partitioned / carry a filesystem)"
-    info "If you want to partition a specific disk anyway, pass --triedb-partition=DEV"
+    info "Review the disk inventory with --list-disks before continuing."
     return 0
   elif (( NON_INTERACTIVE )); then
     info "No --triedb-partition= and --non-interactive — skipping"
@@ -902,7 +909,7 @@ EOF
     return 0
   else
     echo
-    echo "${C_BOLD}Free NVMe disks detected (safe to partition for triedb):${C_RESET}"
+    echo "${C_BOLD}NVMe candidates (subject to final checks):${C_RESET}"
     local i=1
     for d in "${candidates[@]}"; do
       local size_h model
@@ -926,7 +933,11 @@ EOF
     target="${candidates[$((ans-1))]}"
   fi
 
-  local dev="/dev/$target"
+  local dev="/dev/$target" identified
+  identified=$(lsblk -dn -o SERIAL "$dev") || return 1
+  [[ -z "${DB_SERIAL:-}" || "$DB_SERIAL" == "$identified" ]] || { err "TrieDB serial changed"; return 1; }
+  assert_empty_nvme "$target" "$identified" || { err "Target is occupied, ambiguous or unsafe"; return 1; }
+  info "Verified target $dev, serial $identified"
   if [[ ! -b "$dev" ]]; then
     err "$dev is not a block device — aborting"
     return 1
@@ -943,7 +954,18 @@ EOF
   fi
   if ! confirm_destructive "Partition $dev as 'triedb' (single full-disk partition)?" "$ALLOW_TRIEDB_WIPE"; then
     info "Skipped by operator"
+    if [[ -n "${DB_SERIAL:-}" ]] && (( ! DRY_RUN )); then return 1; fi
     return 0
+  fi
+
+  # A raw database can have no signatures. The serial flow scanned both devices
+  # before mounting either one. Protect the original single-disk path as well.
+  if [[ -z "${DB_SERIAL:-}" ]] && (( ! DRY_RUN )); then
+    local bytes
+    bytes=$(lsblk -brdn -o SIZE "$dev") || return 1
+    [[ "$bytes" =~ ^[1-9][0-9]*$ ]] || return 1
+    info "Checking the complete blank disk before partitioning $dev"
+    cmp --silent --bytes="$bytes" "$dev" /dev/zero || { err "Data present or read failed"; return 1; }
   fi
 
   # LBA check (per docs: must be 512-byte).
@@ -962,6 +984,7 @@ EOF
         if (( DRY_RUN )); then
           echo "  ${C_DIM}[dry-run] nvme format $dev --lbaf=0 --force${C_RESET}"
         else
+          assert_empty_nvme "$target" "$identified" || return 1
           run "nvme format $dev --lbaf=0" nvme format "$dev" --lbaf=0 --force || {
             err "nvme format failed — see $LOG_FILE"
             return 1
@@ -987,6 +1010,7 @@ EOF
     }
   fi
 
+  assert_empty_nvme "$target" "$identified" || { err "Target changed during setup"; return 1; }
   run "parted: mklabel gpt on $dev" parted -s "$dev" mklabel gpt || return 1
   run "parted: mkpart triedb on $dev" parted -s "$dev" mkpart triedb 0% 100% || return 1
   # Wait for kernel to re-read the partition table and for udev to create
@@ -1006,6 +1030,14 @@ EOF
   fi
   local part_dev="/dev/$part_name"
 
+  [[ "$part_name" == "${target}p1" &&
+     "$(lsblk -dn -o SERIAL "$dev")" == "$identified" &&
+     "$(lsblk -dn -o PKNAME "$part_dev")" == "$target" &&
+     "$(lsblk -dn -o PARTLABEL "$part_dev")" == triedb ]] || {
+    err "New partition does not match the confirmed drive"
+    return 1
+  }
+
   local partuuid
   partuuid=$(lsblk -no PARTUUID "$part_dev" 2>/dev/null | tr -d ' ')
   if [[ -z "$partuuid" ]]; then
@@ -1013,6 +1045,11 @@ EOF
     return 1
   fi
   NEW_TRIEDB_UUID=$partuuid
+  # A killed installer may never return to its parent. Bind a later resume
+  # to this exact partition before any initialization is attempted.
+  if [[ -n "${DB_SERIAL:-}" ]]; then
+    python3 -IB "$VOLUME_TOOL" bind "$DB_SERIAL" "$partuuid" || return 1
+  fi
   ok "Created $part_dev (PARTUUID=$partuuid)"
 
   # Write udev rule per docs (step_triedb_symlink would also do this, but we do
@@ -1027,10 +1064,11 @@ EOF
   run "reloading udev" udevadm control --reload-rules || true
   run "triggering udev" udevadm trigger || true
   udevadm settle || true
-  if [[ -L /dev/triedb ]]; then
+  if [[ -L /dev/triedb && "$(readlink -f /dev/triedb)" == "$part_dev" ]]; then
     ok "/dev/triedb → $(readlink -f /dev/triedb)"
   else
-    warn "/dev/triedb symlink did not appear after udev trigger — may need reboot"
+    err "/dev/triedb does not point to the expected partition after udev trigger"
+    return 1
   fi
 }
 
@@ -3480,6 +3518,10 @@ EOF
   fi
 
   local failed=()
+  if [[ -n "${DB_SERIAL:-}" ]] && (( WITH_SNAPSHOT_RESTORE && ! DRY_RUN )) && [[ ! ${SNAPSHOT_HELPER_SHA256:-} =~ ^[a-fA-F0-9]{64}$ ]]; then
+    err "Review and pin SNAPSHOT_HELPER_SHA256 before preparing storage."
+    return 1
+  fi
   step_preflight       || return 1
   if (( WITH_MONITORING && ! DRY_RUN )) && [[ ! ${GRAFANA_INSTALL_SHA256:-} =~ ^[a-fA-F0-9]{64}$ ]]; then
     err "Specify the reviewed GRAFANA_INSTALL_SHA256."
@@ -3487,7 +3529,16 @@ EOF
   fi
   step_dependencies    || return 1
   python3 -I -c "import tomllib" || { err "Python 3.11+ required"; return 1; }
+  if [[ -n "${DB_SERIAL:-}" && $DRY_RUN == 0 ]]; then
+    local resolved
+    resolved=$(python3 -IB "$VOLUME_TOOL" prepare "$NODE_DISK" "$DB_SERIAL" "$DISK_CONFIRM") || return 1
+    [[ "$resolved" == "$TRIEDB_PARTITION_DEV" ]] || { err "Storage plan changed"; return 1; }
+  fi
   step_monad_user      || return 1
+  if [[ -n "${DB_SERIAL:-}" && "$NODE_DISK" != system && $DRY_RUN == 0 ]]; then
+    mountpoint -q /home/monad || return 1
+    chown monad:monad /home/monad && chmod 0750 /home/monad || return 1
+  fi
   step_ulimits               || failed+=("ulimits")
   step_cve_mitigation        || failed+=("cve-mitigation")
   step_chrony                || failed+=("chrony")

@@ -27,6 +27,21 @@ Run from the repository root. Select the network explicitly. The default role is
 sudo ./monad-tools install --network=testnet --full-node --dry-run --no-snapshot-restore
 ```
 
+## Disk placement on a new node
+
+Use the full checkout. Run the following in a terminal to view candidates and rehearse the choice. The list checks visible disk metadata. The installer reads the entire selected drives for nonzero bytes only during actual preparation.
+
+```bash
+sudo ./monad-tools install --list-disks
+sudo ./monad-tools install --network=testnet --full-node --choose-disks --dry-run --no-snapshot-restore
+```
+
+Choose a dedicated NVMe for TrieDB first. For the node directory, choose the current filesystem or another blank NVMe. Enter cancels either choice. For an explicit preview use `--node-disk=system --triedb-serial=DB_SERIAL` in place of `--choose-disks`, replacing `DB_SERIAL` with the device serial. Replace `system` with another serial for a dedicated node drive. With normal preflight enabled, the serial path requires at least 1700 GiB for the database and 500 GiB for a separate node drive. TrieDB requires 512-byte logical sectors.
+
+During a real installation confirm the exact pair in node, database order. Unattended setup requires all three flags `--non-interactive`, `--allow-triedb-wipe` and `--confirm-disks=HOME,DB` with both values matching the explicit selections. An existing installation requires a separate migration plan. Rehearse first and keep an independent backup.
+
+APT installs packages on Ubuntu. A separate node drive gets an ext4 partition mounted at `/home/monad` by UUID. TrieDB is a raw partition identified by PARTUUID. State is kept under `/var/lib/monad-validator-setup/storage/`. For a dedicated home drive the installer saves `fstab.before` there before changing the mount table. If interrupted, inspect the actual partitions, mounts and saved files before retrying. Uninstallation does not unmount the node disk or remove its fstab entry. Check these before detaching a drive.
+
 ## Prepare the host
 
 1. Review the [Doctor report](../doctor/), disk serial numbers, partitions and mounts. Take an independent backup. Confirm access through a recovery console.
@@ -52,7 +67,12 @@ sudo SNAPSHOT_HELPER_SHA256="${SNAPSHOT_HELPER_SHA256:?verify the helper first}"
                                     Without on-chain registration, bootstraps refuse
                                     to share peer-list (anti-Sybil), so the node never
                                     finds peers. Promote a full-node after stake is in.
---triedb-partition=DEV              DESTRUCTIVE: partition this NVMe for triedb.
+--list-disks                        List candidate NVMe disks with their serials.
+--choose-disks                      Select both roles in an interactive terminal.
+--node-disk=system|SERIAL           Place /home/monad on the OS or a dedicated NVMe.
+--triedb-serial=SERIAL              Select a separate blank NVMe by serial.
+--confirm-disks=HOME,DB             Confirm both values for unattended preparation.
+--triedb-partition=DEV              DESTRUCTIVE: partition a blank NVMe for triedb.
 --triedb-dev=DEV                    IO-scheduler target (no partitioning).
 --allow-nvme-reformat               Allow nvme format --lbaf=0 under --non-interactive.
 --allow-template-replace            Permit overwriting an existing node.toml under

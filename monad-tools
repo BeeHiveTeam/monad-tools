@@ -41,8 +41,12 @@ def recovery(args):
 
 
 def main():
+    if sys.argv[1:2] == ["gui"]:
+        from gui.panel import serve
+        return serve(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("gui", help="local reports and optional isolated KVM maintenance")
     for cmd in ("install", "doctor"):
         sub.add_parser(cmd, help="delegate to the existing command (use --help)")
     for cmd in ("network", "performance"):

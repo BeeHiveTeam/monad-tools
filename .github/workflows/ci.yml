@@ -12,6 +12,8 @@ jobs:
           python3 -B tests/test_node_tools.py
           python3 -B validator-setup/test_setup.py
           python3 -B tests/test_ops.py
+          python3 -B -m unittest gui.test_gui
+          node --check gui/app.js
           ./monad-tools --help
       - name: Scripts parse and pass shellcheck (errors)
         run: |
