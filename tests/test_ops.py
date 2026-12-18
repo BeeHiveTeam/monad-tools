@@ -168,5 +168,122 @@ class Upgrade(unittest.TestCase):
             u.config_ok(self.config,"testnet")
 
 
+class Preflight(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.cfg = self.root / "node.toml"
+        self.cfg.write_text('network_name="testnet"')
+        self.old = dict(zip(u.PACKAGES, ["0.17.0", "0.1.0"]))
+        self.new = dict(zip(u.PACKAGES, ["0.17.1", "0.1.1"]))
+        self.args = SimpleNamespace(apply=False, rollback=None, release_dir=self.root, network="testnet",
+                                    approved="0.17.1,0.1.1", prepare=False, prepared=None)
+        def mock(name, **kw):
+            return self.enterContext(patch.object(u, name, **kw))
+        self.enterContext(patch.object(u, "CONFIG", str(self.cfg)))
+        self.enterContext(patch.object(u, "STATE", self.root))
+        self.enterContext(patch.object(u.shutil, "disk_usage", return_value=SimpleNamespace(free=4*1024**3)))
+        mock("versions", return_value=self.old)
+        mock("targets", return_value=self.new)
+        self.verify = mock("verify", return_value={"number":"22", "sha256":"demo"})
+        self.run = mock("run", return_value="")
+        self.hash = mock("package_hash", side_effect=lambda p, v: u.hashlib.sha256((p+v).encode()).hexdigest())
+        self.stopped = mock("stopped", side_effect=AssertionError("check must allow live services"))
+        self.install = mock("install", side_effect=AssertionError("unexpected install"))
+        self.stage = mock("stage", side_effect=self.fake_package)
+
+    def fake_package(self, pkg, version, folder):
+        path = folder / f"{pkg}={version}.deb"
+        path.write_bytes((pkg+version).encode())
+        return {"path": path.name, "sha256": u.digest(path)}
+
+    def test_preflight_does_not_install(self):
+        result = u.upgrade(self.args)
+        self.assertFalse(result["ready_to_stop"])
+        self.assertEqual(result["blockers"], [])
+        self.assertEqual(result["changes"], list(u.PACKAGES))
+        self.verify.assert_called_once_with(self.root, "testnet", self.new)
+        self.assertEqual(self.hash.call_count, 4)
+        self.stage.assert_not_called()
+
+    def test_already_current_and_partial(self):
+        self.old["monad"] = self.new["monad"]
+        self.assertEqual(u.upgrade(self.args)["changes"], ["monad-services"])
+        self.old.update(self.new)
+        result = u.upgrade(self.args)
+        self.assertFalse(result["ready_to_stop"])
+        self.assertEqual(result["changes"], [])
+
+    def test_blockers_and_missing_packages(self):
+        self.hash.side_effect = ValueError("unavailable")
+        self.run.side_effect = lambda *cmd: "incomplete" if cmd[0] == "dpkg" and cmd[1] == "--audit" else ""
+        r = u.upgrade(self.args)
+        self.assertEqual(len(r["blockers"]), 5)
+        self.assertIn("installed monad=", r["blockers"][1])
+        self.assertIn("recommended monad-services=", r["blockers"][-1])
+        self.stage.assert_not_called()
+
+    def test_signed_pair_and_explicit_mode(self):
+        self.args.approved = "0.17.1,0.1.0"
+        with self.assertRaisesRegex(ValueError, "approved"):
+            u.upgrade(self.args)
+        self.args.prepare = True
+        self.args.release_dir = None
+        with self.assertRaisesRegex(ValueError, "release-dir"):
+            u.upgrade(self.args)
+        self.args.prepared = "run-0"
+        with self.assertRaisesRegex(ValueError, "only valid"):
+            u.upgrade(self.args)
+
+    def test_prepare_and_detect_changed_files(self):
+        current = u.preflight(self.args, "testnet")
+        folder = u.stage_pair(current.copy())
+        record = json.loads((folder / "state.json").read_text())
+        u.validate_prepared(folder, record, current)
+        self.assertEqual(self.stage.call_count, 4)
+        for key in ("before", "after"):
+            path = folder / record[key][0]["path"]
+            original = path.read_bytes()
+            path.write_bytes(b"wrong")
+            with self.assertRaisesRegex(ValueError, "package changed"):
+                u.validate_prepared(folder, record, current)
+            path.write_bytes(original)
+        for field in ("release", "network", "installed", "recommended", "changes"):
+            with self.assertRaisesRegex(ValueError, field):
+                u.validate_prepared(folder, record, {**current,field:None})
+        self.cfg.write_text('network_name="mainnet"')
+        with self.assertRaisesRegex(ValueError, "configuration"):
+            u.validate_prepared(folder, record, current)
+
+    def test_partial_staging_removed(self):
+        self.stage.side_effect = [dict(path="temp"), OSError("no disk")]
+        with self.assertRaises(OSError):
+            u.stage_pair(u.preflight(self.args, "testnet"))
+        self.assertFalse(list(self.root.glob("run-*")))
+
+    def test_invalid_preparation(self):
+        for run in ("", "run-../foo", "/tmp/run-x", "run-123/../run-a"):
+            with self.assertRaisesRegex(ValueError, "run ID"):
+                u.saved(run)
+        with self.assertRaisesRegex(ValueError, "already used"):
+            u.validate_prepared(None, {"phase":"pending"}, {})
+
+    def test_documented_steps(self):
+        import re
+        import shlex
+        src=(Path(__file__).resolve().parents[1]/"docs/UPGRADES.md").read_text()
+        blocks=re.findall(r"`{3}bash\n(.*?)`{3}", src, re.S)
+        self.assertEqual(len(blocks), 4)
+        for name, block in zip(("check","prepare","apply","rollback"),blocks):
+            args = shlex.split(block.replace(chr(92)+"\n"," "))
+            self.assertIn("--"+name,args)
+            if name!="rollback":
+                self.assertIn("--release-dir",args)
+                self.assertIn("--approved",args)
+            if name=="apply":
+                self.assertIn("--prepared",args)
+
+
+
 if __name__=="__main__":
     unittest.main()

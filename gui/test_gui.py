@@ -239,6 +239,38 @@ class Guard(unittest.TestCase):
             release.signatures(a + b, keys)
 
 
+class UpgradePreparation(unittest.TestCase):
+    def test_gui_reuses_verified_run(self):
+        def noop(*args):
+            pass
+
+        for ready in (True, False):
+            commands = []
+            def execute(*args):
+                commands.append(args)
+                if "--prepare" in args:
+                    return json.dumps(dict(ready_to_stop=ready, run_id="run-lab"))
+                return json.dumps(dict(phase="pending", run_id="run-lab"))
+
+            with patch.object(release, "versions", side_effect=[release.BASE, release.RELEASE]), \
+                 patch.object(release, "release", return_value=dict(changes=["monad"], blockers=[])), \
+                 patch.object(release, "stopped"), patch.object(release, "config_ok"):
+                args = ("apply", execute, noop, noop, noop, noop)
+                if ready:
+                    release.transact(*args)
+                    self.assertEqual(len(commands), 2)
+                    self.assertIn("--apply", commands[1])
+                    self.assertEqual(commands[1][-2:], ("--prepared", "run-lab"))
+                else:
+                    with self.assertRaises(ValueError):
+                        release.transact(*args)
+                    self.assertEqual(len(commands), 1)
+                self.assertIn("--prepare", commands[0])
+                for command in commands:
+                    self.assertIn("--release-dir", command)
+                    self.assertIn("--approved", command)
+
+
 class Drives(unittest.TestCase):
     def setUp(self):
         self.a = disks()[1]

@@ -88,10 +88,14 @@ def main():
     g.add_argument("--check", action="store_true")
     g.add_argument("--apply", action="store_true")
     g.add_argument("--rollback", metavar="RUN_ID")
+    g.add_argument("--prepare", action="store_true",
+                   help="verify the release and stage upgrade and rollback packages before stopping")
+    p.add_argument("--prepared", metavar="RUN_ID",
+                   help="apply only the verified local files from this preparation")
     p.add_argument("--network", choices=(*CHAINS, "auto"), default="auto")
     p.add_argument("--confirm")
     p.add_argument("--approved")
-    p.add_argument("--release-dir", type=Path, help="signed announcement and public MF keys (required to apply)")
+    p.add_argument("--release-dir", type=Path, help="signed announcement and public MF keys (required to prepare or apply)")
     p.set_defaults(func=upgrade)
     if sys.argv[1:2] in (["install"], ["doctor"]):
         self_update.lock()

@@ -1,4 +1,4 @@
-"""Offline package transaction. Never start nodes, touch TrieDB or copy signing keys."""
+"""Online preflight and local package transaction. Never start nodes, touch TrieDB or copy signing keys."""
 import contextlib
 import fcntl
 import hashlib
@@ -80,12 +80,18 @@ def save(folder, record):
         os.close(fd)
 
 
-def stage(pkg, version, folder):
+def package_hash(pkg, version):
     require(pkg in PACKAGES and VERSION.fullmatch(version), "bad package request")
     spec = pkg + "=" + version
     meta = run("apt-cache", "show", spec)
     hashes = set(re.findall(r"^SHA256: ([a-f0-9]{64})$", meta, re.M))
     require(len(hashes) == 1, "missing or ambiguous package digest")
+    return hashes.pop()
+
+
+def stage(pkg, version, folder):
+    expected = package_hash(pkg, version)
+    spec = pkg + "=" + version
     path = folder / (spec + ".deb")
     cached = Path("/var/cache/apt/archives") / f"{pkg}_{version}_amd64.deb"
     if cached.is_file():
@@ -98,10 +104,11 @@ def stage(pkg, version, folder):
             files = list(Path(tmp).glob("*.deb"))
             require(len(files) == 1, "ambiguous download")
             files[0].replace(path)
-    require(digest(path) in hashes, "package hash mismatch")
-    require(run("dpkg-deb", "-f", str(path), "Package") == pkg and
+    require(digest(path) == expected, "package hash mismatch")
+    require(run("dpkg-deb", "-f", str(path), "Architecture") == "amd64" and
+            run("dpkg-deb", "-f", str(path), "Package") == pkg and
             run("dpkg-deb", "-f", str(path), "Version") == version, "wrong deb identity")
-    return {"path": path.name, "sha256": hashes.pop()}
+    return {"path": path.name, "sha256": expected}
 
 
 @contextlib.contextmanager
@@ -170,17 +177,89 @@ def transact(folder, record):
         raise ValueError("upgrade failed and previous packages were restored") from None
 
 
+SETS = (("before", "installed"), ("after", "recommended"))
+
+
+def preflight(args, net):
+    report = plan(net)
+    if args.release_dir is not None:
+        report["release"] = verify(args.release_dir, net, report["recommended"])
+    if args.approved is not None:
+        require(args.approved == ",".join(report["recommended"][p] for p in PACKAGES),
+                "confirm the pair from the signed release with --approved CORE,RPC")
+    if report["changes"] and not report["blockers"]:
+        if run("dpkg", "--audit"):
+            report["blockers"].append("resolve dpkg issues first")
+        for _, field in SETS:
+            for pkg in report["changes"]:
+                version = report[field][pkg]
+                try:
+                    package_hash(pkg, version)
+                except (OSError, ValueError, TimeoutError):
+                    report["blockers"].append(f"no unique APT digest for {field} {pkg}={version}")
+    return report
+
+
+def stage_pair(record):
+    folder = Path(tempfile.mkdtemp(prefix="run-", dir=STATE))
+    try:
+        config = Path(CONFIG)
+        record["config_hash"] = digest(config)
+        shutil.copyfile(config, folder / "node.toml")
+        require(digest(folder / "node.toml") == record["config_hash"], "configuration copy failed")
+        for key, field in SETS:
+            record[key] = [stage(p, record[field][p], folder) for p in record["changes"]]
+        require(versions() == record["installed"] and digest(config) == record["config_hash"],
+                "package or configuration changed during preparation")
+        require(shutil.disk_usage(folder).free >= 2 * 1024**3, "insufficient space after staging")
+        record["phase"] = "prepared"
+        save(folder, record)
+        return folder
+    except Exception:
+        # Only our fresh directory, before installation or any service changes.
+        shutil.rmtree(folder)
+        raise
+
+
+def saved(run_id):
+    require(re.fullmatch(r"run-[a-z0-9_]+", run_id), "invalid run ID")
+    folder = STATE / run_id
+    require(not folder.is_symlink() and folder.is_dir() and folder.stat().st_uid == 0
+            and not folder.stat().st_mode & 0o077, "invalid private run directory")
+    return folder, json.loads((folder / "state.json").read_text())
+
+
+def validate_prepared(folder, record, current):
+    require(record["phase"] == "prepared", "preparation already used")
+    for field in ("network", "installed", "recommended", "changes", "release"):
+        require(record[field] == current[field], "preparation no longer matches " + field)
+    require(digest(Path(CONFIG)) == record["config_hash"] == digest(folder / "node.toml"),
+            "configuration changed since preparation")
+    # Verify BOTH sets before touching systemd, including files needed only for rollback.
+    for key, field in SETS:
+        require(len(record[key]) == len(current["changes"]), "incomplete package set")
+        for pkg, item in zip(current["changes"], record[key]):
+            version = current[field][pkg]
+            path = folder / f"{pkg}={version}.deb"
+            require(item["path"] == path.name and not path.is_symlink() and path.is_file()
+                    and digest(path) == item["sha256"] == package_hash(pkg, version),
+                    "prepared package changed")
+
+
 def upgrade(args):
-    if not (args.apply or args.rollback):
-        report = plan(network(args.network))
-        if args.release_dir:
-            report["release"] = verify(args.release_dir, report["network"], report["recommended"])
-        return report
+    prepare = getattr(args, "prepare", False)
+    prepared = getattr(args, "prepared", None)
+    require(prepared is None or args.apply, "--prepared is only valid with --apply")
     require(not args.apply or args.release_dir, "--apply requires --release-dir")
+    if not (args.apply or args.rollback or prepare):
+        return dict(preflight(args, network(args.network)), ready_to_stop=False)
+    require(not prepare or args.release_dir, "--prepare requires --release-dir")
     require(not args.rollback or not (args.release_dir or args.approved), "rollback uses the saved record")
+    require(args.rollback or args.approved, "provide --approved CORE,RPC")
     require(os.geteuid() == 0, "maintenance requires root")
-    require(args.network != "auto" and args.confirm == args.network, "confirm the explicit network")
-    stopped()
+    require(args.network != "auto" and (prepare or args.confirm == args.network), "confirm the explicit network")
+    if not prepare:
+        stopped()
     os.umask(0o077)
     STATE.mkdir(mode=0o700, exist_ok=True)
     require(not STATE.is_symlink() and STATE.stat().st_uid == 0 and not STATE.stat().st_mode & 0o077,
@@ -188,27 +267,28 @@ def upgrade(args):
     with (STATE / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.rollback:
-            require(re.fullmatch(r"run-[a-z0-9_]+", args.rollback), "invalid run ID")
-            folder = STATE / args.rollback
-            record = json.loads((folder / "state.json").read_text())
+            folder, record = saved(args.rollback)
             require(record["network"] == args.network, "wrong network for this backup")
             with inhibit(folder):
                 rollback(folder, record)
         else:
-            record = plan(args.network)
-            require(not record["blockers"] and record["changes"], "no safe upgrade to apply")
-            require(args.approved == ",".join(record["recommended"][p] for p in PACKAGES),
-                    "confirm the pair from the signed release with --approved CORE,RPC")
-            record["release"] = verify(args.release_dir, args.network, record["recommended"])
-            require(not run("dpkg", "--audit"), "resolve dpkg issues first")
-            folder = Path(tempfile.mkdtemp(prefix="run-", dir=STATE))
-            config = Path(CONFIG)
-            record["config_hash"] = digest(config)
-            shutil.copyfile(config, folder / "node.toml")
-            for key, field in (("before", "installed"), ("after", "recommended")):
-                record[key] = [stage(p, record[field][p], folder) for p in record["changes"]]
+            record = preflight(args, args.network)
+            require(not record["blockers"], "upgrade blocked: " + ", ".join(record["blockers"]))
+            require(record["changes"], "already current; no package change required")
+            if prepared is not None:
+                folder, prior = saved(prepared)
+                validate_prepared(folder, prior, record)
+                record = prior
+            else:
+                # Accept v1.0.0 calls on already stopped nodes. Never fall back
+                # to downloads when an explicit preparation was supplied.
+                folder = stage_pair(record)
+            if prepare:
+                return dict(run_id=folder.name, phase="prepared", services="unchanged",
+                            ready_to_stop=True, changes=record["changes"], release=record["release"],
+                            network=args.network, installed=record["installed"], recommended=record["recommended"])
             with inhibit(folder):
-                require(versions() == record["installed"] and digest(config) == record["config_hash"],
+                require(versions() == record["installed"] and digest(Path(CONFIG)) == record["config_hash"],
                         "package or configuration changed during preparation")
                 record["generation"] = generation()
                 transact(folder, record)

@@ -6,7 +6,7 @@
     "0.17.1"
   ],
   "summary": {
-    "en": "Signed updates and rollback, integrity checks and dashboard notifications.",
-    "ru": "Подписанные обновления и откат, проверка целостности и уведомления в панели."
+    "en": "Verify signed releases and prepare both upgrade and rollback packages before stopping the node.",
+    "ru": "Проверка подписанного объявления и подготовка пакетов для обновления и отката до остановки ноды."
   }
 }

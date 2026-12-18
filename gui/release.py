@@ -31,9 +31,13 @@ def transact(what, execute, validate, save, load, progress):
     if what == "apply":
         require(versions() == BASE, "Неверная исходная версия")
         validate()
-        require(not release(execute, save, progress)["blockers"], "Есть замечания проверки")
+        checked = release(execute, save, progress)
+        require(checked["changes"] and not checked["blockers"], "Нет изменений или есть замечания проверки")
         progress("Копирование конфигурации, проверка SHA-256, установка пакетов")
-        r = json.loads(execute(*args, "--apply", "--release-dir", str(MF), "--approved", ",".join(RELEASE.values())))
+        pair = ["--release-dir", str(MF), "--approved", ",".join(RELEASE.values())]
+        prepared = json.loads(execute(*args, "--prepare", *pair))
+        require(prepared["ready_to_stop"], "Пакеты не подготовлены")
+        r = json.loads(execute(*args, "--apply", *pair, "--prepared", prepared["run_id"]))
     else:
         record = load("change")
         require(record and record["phase"] == "pending", "Нет доступного отката")

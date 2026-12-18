@@ -129,8 +129,8 @@ The VDP command reads the public MonadInfra snapshot for the selected network. I
 
 ## Upgrades
 
-1. Check the signed release announcement for the target network. Compare the exact `monad` and `monad-services` versions with the output of `upgrade --check`.
-2. Read the [offline maintenance guide](docs/UPGRADES.md). Verify backups and recovery access before stopping services in a planned window.
+1. Keep the node running. Use the [upgrade guide](docs/UPGRADES.md) to check the signed release with `--release-dir` and the approved pair of package versions.
+2. Run `upgrade --prepare` while online. Verify backups and wait for `ready_to_stop: true` before stopping services. Pass the returned run ID to `upgrade --apply --prepared` with the same release directory. Apply still requires access to Foundation data.
 3. After maintenance, check both packages, chain identity, advancing blocks, peer sessions and monitoring.
 
 For a suspected stall, read the [watchdog guide](watchdog/). Automated recovery is limited to explicitly configured full nodes. Validators require manual intervention.
