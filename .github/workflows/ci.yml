@@ -6,12 +6,20 @@ jobs:
   shell:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check the source tree for secrets
+        run: |
+          docker run --rm --network none -v "$PWD:/src:ro" \
+            zricethezav/gitleaks@sha256:691af3c7c5a48b16f187ce3446d5f194838f91238f27270ed36eef6359a574d9 \
+            dir /src --redact --no-banner
       - name: Test node tools and installer on fixtures
         run: |
           python3 -B tests/test_node_tools.py
           python3 -B validator-setup/test_setup.py
           python3 -B tests/test_ops.py
+          /usr/bin/python3 -IB tests/test_security.py
           python3 -B -m unittest gui.test_gui
           node --check gui/app.js
           ./monad-tools --help
@@ -20,4 +28,4 @@ jobs:
           files=$(git ls-files | while read -r f; do if head -1 "$f" | grep -qE '^#!.*(bash|sh)'; then echo "$f"; fi; done)
           echo "$files"
           for f in $files; do bash -n "$f"; done
-          docker run --rm -v "$PWD:/m:ro" -w /m koalaman/shellcheck:stable -S error $files
+          docker run --rm -v "$PWD:/m:ro" -w /m koalaman/shellcheck@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d -S error $files

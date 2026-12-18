@@ -1,6 +1,7 @@
 """Read-only diagnostics for the local node and public validator registry."""
 import json
 import os
+import subprocess
 import stat
 import time
 import tomllib
@@ -160,20 +161,53 @@ def security(args):
     except (ValueError, OSError):
         result["known_network"] = result["removed_key_absent"] = None
     try:
-        result["ufw_active"] = run("ufw", "status").startswith("Status: active")
-    except (OSError, ValueError):
+        first = run("ufw", "status").partition("\n")[0]
+        result["ufw_active"] = {"Status: active": True, "Status: inactive": False}.get(first)
+    except (OSError, ValueError, subprocess.SubprocessError):
         result["ufw_active"] = None
-    listeners = run("ss", "-H", "-ltn").splitlines()
+    try:
+        listeners = [line.split() for line in run("ss", "-H", "-ltn").splitlines()]
+        require(all(len(row) >= 5 and row[0] == "LISTEN" and ":" in row[3] for row in listeners),
+                "unknown socket table")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        listeners = None
     for port in (8080, 8081, 9143, 9144, 9145):
-        addrs = [l.split()[3].rsplit(":", 1)[0] for l in listeners if l.split()[3].endswith(":"+str(port))]
+        if listeners is None:
+            result["bind_"+str(port)] = None
+            continue
+        addrs = [row[3].rsplit(":", 1)[0] for row in listeners if row[3].endswith(":"+str(port))]
         result["bind_"+str(port)] = ("absent" if not addrs else
             "loopback" if all(a in ("127.0.0.1", "[::1]") for a in addrs) else "check firewall allowlist")
     for port in (9143, 9144, 9145):
-        if result["bind_"+str(port)] != "absent":
+        if result["bind_"+str(port)] not in (None, "absent"):
             try:
                 body = read("http://127.0.0.1:"+str(port)+"/metrics")
                 prefix = {9143:"monad_node_",9144:"monad_rpc_",9145:"monad_"}[port]
                 result["native_"+str(port)] = any(s.startswith(prefix) for s in body.splitlines())
-            except OSError:
+            except (OSError, ValueError):
                 result["native_"+str(port)] = None
     return result
+
+def verdict(report):
+    """Strict local policy. An external listener needs independent firewall review."""
+    failures, unknown = [], []
+    for name in ("config_permissions", "environment_permissions", "known_network", "removed_key_absent"):
+        if report.get(name) is False:
+            failures.append(name)
+        elif report.get(name) is not True:
+            unknown.append(name)
+    if report.get("ufw_active") is not True:
+        # Other firewalls may exist. Do not assert that the host is unprotected.
+        unknown.append("ufw_active")
+    for port in (8080, 8081, 9143, 9144, 9145):
+        bind = "bind_" + str(port)
+        if report.get(bind) not in ("absent", "loopback"):
+            unknown.append(bind)
+        if port >= 9143 and report.get(bind) == "loopback":
+            key = "native_" + str(port)
+            if report.get(key) is False:
+                failures.append(key)
+            elif report.get(key) is not True:
+                unknown.append(key)
+    return dict(report, blockers=failures, unknown=unknown,
+                status="fail" if failures else "unknown" if unknown else "pass")

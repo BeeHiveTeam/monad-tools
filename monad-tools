@@ -57,7 +57,9 @@ def main():
     p.add_argument("--validator", type=int, required=True)
     p.add_argument("--network", choices=(*CHAINS, "auto"), default="auto")
     p.set_defaults(func=observe.vdp)
-    sub.add_parser("security").set_defaults(func=observe.security)
+    p = sub.add_parser("security")
+    p.add_argument("--strict", action="store_true", help="exit 1 on policy failure, 2 on incomplete evidence")
+    p.set_defaults(func=observe.security)
     p = sub.add_parser("recovery")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--check", action="store_true")
@@ -72,6 +74,7 @@ def main():
     p.add_argument("--network", choices=(*CHAINS, "auto"), default="auto")
     p.add_argument("--confirm")
     p.add_argument("--approved")
+    p.add_argument("--release-dir", type=Path, help="signed announcement and public MF keys (required to apply)")
     p.set_defaults(func=upgrade)
     if sys.argv[1:2] in (["install"], ["doctor"]):
         script = "validator-setup/monad-validator-setup" if sys.argv[1] == "install" else "doctor/monad-doctor"
@@ -81,6 +84,10 @@ def main():
     result = args.func(args)
     if isinstance(result, int):
         return result
+    if args.command == "security" and args.strict:
+        result = observe.verdict(result)
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return {"pass": 0, "fail": 1, "unknown": 2}[result["status"]]
     print(json.dumps(result, indent=2, allow_nan=False))
     return 1 if result.get("blockers") else 0
 

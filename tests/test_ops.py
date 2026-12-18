@@ -90,11 +90,11 @@ class Upgrade(unittest.TestCase):
         self.config=self.folder/"node.toml"
         self.config.write_text('network_name = "testnet"\n')
         self.enterContext(patch.object(u,"CONFIG",str(self.config)))
-        self.enterContext(patch.object(u,"generation",return_value=["original"]))
+        self.enterContext(patch.object(u,"generation",return_value={"boot": "original"}))
         self.old={"monad":"0.17.0","monad-services":"0.1.0"}
         self.new={"monad":"0.17.1","monad-services":"0.1.1"}
         self.record=dict(installed=self.old,recommended=self.new,config_hash=u.digest(self.config),
-                         generation=["original"],before=[],after=[],phase="pending")
+                         generation={"boot": "original"},before=[],after=[],phase="pending")
         for label in ("before","after"):
             file=self.folder/label
             file.write_text(label)
@@ -140,7 +140,7 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(self.calls,[])
 
     def test_after_start_rejects_rollback(self):
-        self.record["generation"]=["changed"]
+        self.record["generation"]={"boot": "changed"}
         with self.assertRaises(ValueError):
             u.rollback(self.folder,self.record)
         self.assertFalse(self.calls)

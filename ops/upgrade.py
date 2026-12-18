@@ -10,6 +10,7 @@ import shutil
 import tempfile
 import tomllib
 
+from .release import verify
 from .common import CONFIG, PACKAGES, SERVICES, VERSION, network, require, run, targets, versions
 
 STATE = Path("/var/lib/monad-tools")
@@ -30,9 +31,12 @@ def stopped():
 
 def generation():
     # Refuse rollback even after another operator started and stopped a unit.
-    return [BOOT.read_text().strip()] + [
-        run("systemctl", "show", u, "-p", "ExecMainStartTimestampMonotonic", "--value")
-        for u in SERVICES]
+    values = {}
+    for unit in UNITS:
+        stamp = run("systemctl", "show", unit, "-p", "ExecMainStartTimestampMonotonic", "--value")
+        require(stamp.isdecimal(), f"unknown activation history for {unit}")
+        values[unit] = stamp
+    return {"boot": BOOT.read_text().strip(), "starts": values}
 
 
 def config_ok(path, net):
@@ -69,6 +73,11 @@ def save(folder, record):
         f.flush()
         os.fsync(f.fileno())
     tmp.replace(folder / "state.json")
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def stage(pkg, version, folder):
@@ -134,6 +143,7 @@ def install(folder, staged, expected):
 def rollback(folder, record):
     require(record["phase"] in ("installing", "pending", "rollback_pending"), "already rolled back")
     stopped()
+    require(not isinstance(record["generation"], list), "legacy activation record; manual recovery required")
     require(record["generation"] == generation(), "boot or process changed; manual recovery required")
     allowed = (record["installed"], record["recommended"])
     if record["phase"] == "pending":
@@ -162,7 +172,12 @@ def transact(folder, record):
 
 def upgrade(args):
     if not (args.apply or args.rollback):
-        return plan(network(args.network))
+        report = plan(network(args.network))
+        if args.release_dir:
+            report["release"] = verify(args.release_dir, report["network"], report["recommended"])
+        return report
+    require(not args.apply or args.release_dir, "--apply requires --release-dir")
+    require(not args.rollback or not (args.release_dir or args.approved), "rollback uses the saved record")
     require(os.geteuid() == 0, "maintenance requires root")
     require(args.network != "auto" and args.confirm == args.network, "confirm the explicit network")
     stopped()
@@ -184,6 +199,7 @@ def upgrade(args):
             require(not record["blockers"] and record["changes"], "no safe upgrade to apply")
             require(args.approved == ",".join(record["recommended"][p] for p in PACKAGES),
                     "confirm the pair from the signed release with --approved CORE,RPC")
+            record["release"] = verify(args.release_dir, args.network, record["recommended"])
             require(not run("dpkg", "--audit"), "resolve dpkg issues first")
             folder = Path(tempfile.mkdtemp(prefix="run-", dir=STATE))
             config = Path(CONFIG)

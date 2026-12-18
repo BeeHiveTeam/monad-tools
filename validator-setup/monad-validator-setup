@@ -39,7 +39,7 @@
 #   sudo ./monad-validator-setup --triedb-partition=nvme1n1   # DESTRUCTIVE: partition this disk for triedb
 #   sudo ./monad-validator-setup --triedb-format       # (compatibility only, never formats existing partitions)
 #   sudo ./monad-validator-setup --beneficiary=0x... --node-name=BeeHive-1   # write into node.toml
-#   sudo ./monad-validator-setup --generate-keys --keys-password=auto        # auto-gen + show password
+#   sudo ./monad-validator-setup --generate-keys --keys-password=auto        # auto-gen, never display
 #   sudo ./monad-validator-setup --generate-keys --keys-password=prompt      # prompt for password
 #   sudo ./monad-validator-setup --sign-name-record    # (kept for back-compat — name-record sign now AUTO-runs)
 #   sudo ./monad-validator-setup --start-services      # systemctl enable+start monad-* (FINAL, opt-in)
@@ -67,6 +67,7 @@ DB_SERIAL=""
 DISK_CONFIRM=""
 LIST_DISKS=0
 CHOOSE_DISKS=0
+KEY_TOOL="$(dirname "$0")/../ops/keystore.py"
 VOLUME_TOOL="$(dirname "$0")/../ops/volumes.py"
 TRIEDB_DEV=""
 TRIEDB_PARTITION_DEV=""     # if set, step_triedb_partition uses this disk non-interactively
@@ -84,7 +85,7 @@ ALLOW_SNAPSHOT_OVERWRITE=0  # if 1, --non-interactive may overwrite an EXISTING 
 BENEFICIARY=""              # 0x... address — auto-injected into node.toml if set
 NODE_NAME=""                # unique moniker — auto-injected into node.toml if set
 RESIGN_NAME_RECORD=0      # set when a public-IP change forces a name-record re-sign
-WITH_KEYS=0                 # if 1, run monad-keystore create with KEYSTORE_PASSWORD source
+WITH_KEYS=0                 # if 1, run monad-keystore create with protected input
 KEYSTORE_PASSWORD_INPUT=""  # "auto" | "prompt" | "" (interactive picks)
 WITH_SIGN_NAME_RECORD=0     # if 1, run monad-sign-name-record + inject into node.toml
 WITH_START_SERVICES=0       # if 1, systemctl enable+start monad-* services (FINAL)
@@ -286,7 +287,7 @@ FLAGS (all optional)
   --beneficiary=0x...               Rewards address; written into node.toml.
   --node-name=NAME                  Unique moniker; written into node.toml.
   --generate-keys                   monad-keystore create SECP + BLS keys.
-  --keys-password=auto|prompt       auto = generate + show; prompt = type twice.
+  --keys-password=auto|prompt       auto stores privately in .env, prompt asks twice.
   --sign-name-record                (no-op flag — Auth UDP sig auto-generated)
   --triedb-format                   (compatibility only, never formats existing partitions)
   --snapshot-restore                Force docs hard-reset snapshot (DEFAULT ON).
@@ -665,7 +666,7 @@ step_dependencies() {
   # after iptables-persistent) silently removes iptables-persistent. We do NOT
   # bundle iptables-persistent here. The iptables UDP DROP rule is persisted
   # via UFW's /etc/ufw/before.rules instead (handled by step_iptables_ddos).
-  local pkgs=(curl gnupg nvme-cli aria2 wget zstd jq ethtool ufw iptables parted python3)
+  local pkgs=(curl gnupg nvme-cli aria2 wget zstd jq ethtool ufw iptables parted python3 python3-cryptography)
   local missing=()
   for p in "${pkgs[@]}"; do
     dpkg -l "$p" 2>/dev/null | grep -qE '^.i  ' || missing+=("$p")
@@ -1319,22 +1320,7 @@ PYEOF
 }
 
 # ===== Step: generate validator keys (optional) =====
-# Per docs: openssl rand → KEYSTORE_PASSWORD in /home/monad/.env, then
-# monad-keystore create for SECP + BLS keys. Operator picks password mode:
-#   1) auto-generate (display once — must back up immediately)
-#   2) enter manually (twice for confirmation)
-# Skipped silently if keys already exist.
-# Make key material safe to leave on disk. Idempotent and safe to call when some of the files
-# do not exist yet — used both on the success path and before every early return, so a failed
-# or skipped key step can never leave private keys world-readable.
-lock_down_keys() {
-  chown monad:monad /home/monad/monad-bft/config/id-secp /home/monad/monad-bft/config/id-bls 2>/dev/null || true
-  chmod 0600 /home/monad/monad-bft/config/id-secp /home/monad/monad-bft/config/id-bls 2>/dev/null || true
-  chown monad:monad /home/monad/pubkey-secp-bls 2>/dev/null || true
-  chmod 0600 /home/monad/pubkey-secp-bls 2>/dev/null || true
-  chmod 0600 /opt/monad/backup/*-backup 2>/dev/null || true
-}
-
+# Native utilities receive only a transient descriptor, never the real password.
 step_generate_keys() {
   section "Validator key generation (optional)"
 
@@ -1350,7 +1336,7 @@ step_generate_keys() {
     # Re-assert ownership/permissions even when skipping: an earlier run that died between
     # key creation and the chown left them root:root 0644, and this branch is exactly where
     # every subsequent run ends up — so without this the bad state was never repaired.
-    lock_down_keys
+    python3 -IB "$KEY_TOOL" protect || return 1
     ok "Keys already exist in /home/monad/monad-bft/config/ — skipping (perms re-asserted)"
     return 0
   fi
@@ -1389,7 +1375,7 @@ step_generate_keys() {
     else
       echo
       echo "${C_BOLD}Password mode:${C_RESET}"
-      echo "  1) auto-generate strong random password (32 bytes base64, shown ONCE)"
+      echo "  1) auto-generate strong random password (32 bytes base64, stored privately)"
       echo "  2) enter your own password (typed twice, masked)"
       local c=""
       prompt_read c "${C_YELLOW}?${C_RESET} Choose [1/2]: "
@@ -1401,137 +1387,14 @@ step_generate_keys() {
     fi
   fi
 
-  local password=""
-  case "$mode" in
-    auto)
-      if ! command -v openssl >/dev/null 2>&1; then
-        run "installing openssl" apt-get install -y openssl || return 1
-      fi
-      password=$(openssl rand -base64 32)
-      echo
-      echo "${C_BOLD}${C_YELLOW}═══════════════════════════════════════════════════════════"
-      echo "  GENERATED KEYSTORE PASSWORD — BACK UP NOW, SHOWN ONCE:"
-      echo "  ${password}"
-      echo "═══════════════════════════════════════════════════════════${C_RESET}"
-      echo
-      ;;
-    prompt)
-      local pw1 pw2
-      while true; do
-        if [[ -r /dev/tty ]]; then
-          read -srp "Enter keystore password: " pw1 </dev/tty; echo
-          read -srp "Confirm password:         " pw2 </dev/tty; echo
-        else
-          read -srp "Enter keystore password: " pw1; echo
-          read -srp "Confirm password:         " pw2; echo
-        fi
-        if [[ "$pw1" == "$pw2" && -n "$pw1" ]]; then
-          password="$pw1"
-          break
-        fi
-        warn "Passwords don't match (or empty). Try again."
-      done
-      ;;
-  esac
-
   if (( DRY_RUN )); then
-    echo "  ${C_DIM}[dry-run] write KEYSTORE_PASSWORD to /home/monad/.env${C_RESET}"
-    echo "  ${C_DIM}[dry-run] monad-keystore create --key-type secp${C_RESET}"
-    echo "  ${C_DIM}[dry-run] monad-keystore create --key-type bls${C_RESET}"
+    info "Would prepare encrypted SECP and BLS keystores without displaying secrets"
     return 0
   fi
-
-  # Escape single quotes for bash single-quoted-string syntax: ' → '\''
-  # Auto-generated base64 passwords don't contain ', but operator-typed
-  # ones might — without this escape, a password like  abc'def  would
-  # produce  KEYSTORE_PASSWORD='abc'def'  which is a parse error in `source`.
-  local password_esc="${password//\'/\'\\\'\'}"
-
-  # Write to /home/monad/.env (replace existing line or append).
-  local envfile=/home/monad/.env
-  if [[ -f "$envfile" ]] && grep -q '^KEYSTORE_PASSWORD=' "$envfile"; then
-    backup_file "$envfile"
-    # Use awk + temp file for safety. password_esc is pre-escaped so the
-    # resulting `KEYSTORE_PASSWORD='...'` is parseable by `source`.
-    awk -v pw="$password_esc" '
-      /^KEYSTORE_PASSWORD=/ { print "KEYSTORE_PASSWORD='\''" pw "'\''"; next }
-      { print }
-    ' "$envfile" >"${envfile}.tmp" && mv "${envfile}.tmp" "$envfile"
-  else
-    echo "KEYSTORE_PASSWORD='${password_esc}'" >>"$envfile"
-  fi
-  chown monad:monad "$envfile"
-  chmod 0600 "$envfile"
-
-  # Sanity-check the resulting .env actually sources cleanly. If we
-  # corrupted it (escape bug), monad-keystore below will fail in a
-  # confusing way — better catch it here.
-  if ! ( set +u; source "$envfile" >/dev/null 2>&1; [[ -n "${KEYSTORE_PASSWORD:-}" ]] ); then
-    err "$envfile became un-sourceable after writing KEYSTORE_PASSWORD."
-    err "Likely a quoting/escape bug in the password — review and restore from:"
-    err "  ${envfile}.bak.${TS}"
-    return 1
-  fi
-
-  # Backup directory per docs (root-owned, operator-readable only).
-  # mkdir -p alone leaves the dir world-listable (0755) — the password file
-  # inside is 0600 but the directory itself shouldn't even be enumerable
-  # by non-root. Set 0700 explicitly.
-  mkdir -p /opt/monad/backup
-  chmod 0700 /opt/monad/backup
-  echo "Keystore password: $password" >/opt/monad/backup/keystore-password-backup
-  chmod 0600 /opt/monad/backup/keystore-password-backup
-  ok "Wrote KEYSTORE_PASSWORD to $envfile (mode 0600) + backup in /opt/monad/backup/"
-
-  # Generate keys. Docs run this as root (not as monad user) — keystore files
-  # land in /home/monad/monad-bft/config/ owned by root, then a chown to
-  # monad:monad at the end. /opt/monad/backup is also a root-owned dir per
-  # docs. Running as 'monad' fails because /opt/monad/backup is 0755 root —
-  # the user can't write there.
-  # Key generation ONLY. The `grep 'public key'` extraction used to be the last command inside
-  # this `set -e` block, so if its wording ever changed it returned 1, aborted the block and the
-  # function returned BEFORE the chown/chmod below — leaving freshly created keys (and the
-  # private-key backups in /opt/monad/backup) as root:root 0644 while reporting
-  # "monad-keystore create failed". Re-running never repaired it either, because the
-  # "keys already exist" branch skips this step entirely.
-  local keygen_failed=0
-  if ! bash -c "
-    set -e
-    source /home/monad/.env
-    monad-keystore create --key-type secp \
-      --keystore-path /home/monad/monad-bft/config/id-secp \
-      --password \"\$KEYSTORE_PASSWORD\" > /opt/monad/backup/secp-backup
-    monad-keystore create --key-type bls \
-      --keystore-path /home/monad/monad-bft/config/id-bls \
-      --password \"\$KEYSTORE_PASSWORD\" > /opt/monad/backup/bls-backup
-  " 2>>"$LOG_FILE"; then
-    keygen_failed=1
-  fi
-
-  # Lock down whatever DID get created, unconditionally and before any early return.
-  lock_down_keys
-  if (( keygen_failed )); then
-    err "monad-keystore create failed — see $LOG_FILE"
-    err "Common causes:"
-    err "  - monad-keystore binary not found (monad pkg not installed?)"
-    err "  - KEYSTORE_PASSWORD contains chars that broke shell escaping"
-    err "  - /opt/monad/backup not writable"
-    err "Note: any partially created key files have been chowned/chmod'ed already."
-    err "Last 20 lines of log (may contain tool stderr):"
-    tail -20 "$LOG_FILE" | sed 's/^/  /' >&2
-    return 1
-  fi
-
-  # Public-key extraction is cosmetic — it must never fail the step.
-  if ! grep 'public key' /opt/monad/backup/secp-backup /opt/monad/backup/bls-backup \
-       > /home/monad/pubkey-secp-bls 2>>"$LOG_FILE"; then
-    warn "Could not extract 'public key' lines (tool output wording may have changed)."
-    warn "  Keys ARE created; read them from /opt/monad/backup/{secp,bls}-backup."
-  fi
-  lock_down_keys
-  ok "Generated SECP + BLS keys in /home/monad/monad-bft/config/"
-  ok "Public keys recorded in /home/monad/pubkey-secp-bls"
-  warn "${C_BOLD}BACK UP THE PASSWORD NOW. Without it the keys are unrecoverable.${C_RESET}"
+  python3 -IB "$KEY_TOOL" generate "$mode" || return 1
+  ok "Generated encrypted keystores and /home/monad/pubkey-secp-bls"
+  info "Encrypted backups are in /var/backups/monad-tools (root only)."
+  warn "Back up KEYSTORE_PASSWORD from the private .env offline, separately from the encrypted keys."
   NODE_RECONFIGURED=1
 }
 
@@ -1650,10 +1513,7 @@ step_sign_name_record() {
   fi
 
   if [[ -z "$pubip" ]]; then
-    err "Could not auto-detect public IP — skipping. Run manually:"
-    err "  monad-sign-name-record ${snr_addr_args//PUBIP/<YOUR_IP>} \\"
-    err "    --keystore-path /home/monad/monad-bft/config/id-secp \\"
-    err "    --password \"\$KEYSTORE_PASSWORD\" --self-record-seq-num 1"
+    err "Could not auto-detect a public IPv4 address. Resolve connectivity before signing."
     return 1
   fi
   snr_addr_args="${snr_addr_args//PUBIP/$pubip}"
@@ -1682,46 +1542,12 @@ step_sign_name_record() {
   fi
 
   info "Public IP: $pubip"
-  local sig_output
-  # Run as root (not monad) — monad-sign-name-record reads the keystore which
-  # is now monad-owned 0600, but root can read it anyway. Avoids the
-  # /opt/monad/backup permission pitfall that hit step_generate_keys.
-  if ! sig_output=$(bash -c "
-    source /home/monad/.env
-    monad-sign-name-record \
-      ${snr_addr_args} \
-      --keystore-path /home/monad/monad-bft/config/id-secp \
-      --password \"\$KEYSTORE_PASSWORD\" \
-      --self-record-seq-num ${seq_num}
-  " 2>>"$LOG_FILE"); then
-    err "monad-sign-name-record failed — see $LOG_FILE"
-    return 1
-  fi
-
-  # monad-sign-name-record outputs TOML-style lines, e.g.:
-  #   self_name_record_sig = "e8187992a11dd4..."
-  # The naive "last non-empty line" approach captured the WHOLE line
-  # including the `key = "` prefix, then python's set_in_section quoted
-  # it again, producing  self_name_record_sig = "self_name_record_sig = "...""
-  # — which is a TOML parse error (witnessed in production today).
-  # Extract ONLY the value between the outer double quotes.
   local sig
-  sig=$(printf '%s\n' "$sig_output" | awk -F\" '
-    /^[[:space:]]*self_name_record_sig[[:space:]]*=/ {print $2; exit}')
-  if [[ -z "$sig" ]]; then
-    # Fallback: any long hex string in the output (>=60 chars, 0-9a-f)
-    sig=$(printf '%s\n' "$sig_output" | grep -oE '[0-9a-f]{60,}' | head -1)
-  fi
-  if [[ -z "$sig" ]]; then
-    err "Could not parse signature from monad-sign-name-record output."
-    err "Tool stdout was:"
-    printf '%s\n' "$sig_output" | sed 's/^/  /' >&2
-    err "Tool stderr in: $LOG_FILE"
-    return 1
-  fi
-  # Sanity-check: hex only, reasonable length (sig is ~130 hex chars for SECP)
-  if [[ ! "$sig" =~ ^[0-9a-fA-F]{60,}$ ]]; then
-    err "Parsed signature doesn't look hex: '$sig'"
+  local -a address_flags
+  read -ra address_flags <<<"$snr_addr_args"
+  if ! sig=$(python3 -IB "$KEY_TOOL" sign "${address_flags[@]}" --self-record-seq-num "$seq_num") ||
+      [[ ! "$sig" =~ ^[0-9a-fA-F]{60,256}$ ]]; then
+    err "Name-record signing failed. Configuration unchanged."
     return 1
   fi
 
@@ -3436,11 +3262,12 @@ do_uninstall_deep() {
     [[ -e "$f" ]] && rm -f "$f" && ok "Removed $f"
   done
 
-  # Backup directory (with keystore password!) — don't auto-delete; print path.
+  # Key custody is independent of package removal.
   if [[ -d /opt/monad/backup ]]; then
-    warn "/opt/monad/backup/ contains your KEYSTORE_PASSWORD + key backups."
-    warn "NOT removing automatically. Delete manually after off-host backup:"
-    warn "  sudo rm -rf /opt/monad/backup/"
+    warn "Preserved /opt/monad/backup. Review any legacy secrets there."
+  fi
+  if [[ -d /var/backups/monad-tools ]]; then
+    warn "Preserved encrypted keys in /var/backups/monad-tools. Keep the password separately."
   fi
 
   sysctl --system >/dev/null 2>&1 || true
@@ -3472,7 +3299,7 @@ ${C_BOLD}Monad node setup (fresh or stopped node only):${C_RESET}
   ${C_BLUE}⑧${C_RESET} Initialize only a newly created TrieDB partition
   ${C_BLUE}⑨${C_RESET} Download .env + node.toml from Monad Foundation bucket ${C_BOLD}(full-node template by default)${C_RESET}
   ${C_BLUE}⑩${C_RESET} ${C_BOLD}Ask you for: beneficiary address (0x…) + node name${C_RESET}
-  ${C_BLUE}⑪${C_RESET} Generate validator keys (SECP + BLS) — ${C_BOLD}saves password to /opt/monad/backup${C_RESET}
+  ${C_BLUE}⑪${C_RESET} Generate validator keys (SECP + BLS) — ${C_BOLD}stores password in private .env only${C_RESET}
   ${C_BLUE}⑫${C_RESET} Sign Auth UDP name-record + inject into node.toml
   ${C_BLUE}⑬${C_RESET} Native metrics (no collector required)
   ${C_BLUE}⑭${C_RESET} Configure UFW firewall + iptables UDP-DDoS filter

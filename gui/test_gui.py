@@ -98,6 +98,11 @@ class Interrupted(unittest.TestCase):
 
 
 class Guard(unittest.TestCase):
+    def setUp(self):
+        # A running lab may have a private journal. Tests must never read it.
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(r, "STORE", Path(folder)))
+
     def test_select_by_serial(self):
         self.assertEqual(r.select(disks(), "1234")["name"], "nvme1n1")
 
